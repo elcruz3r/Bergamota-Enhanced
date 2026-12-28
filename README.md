@@ -18,6 +18,9 @@
 
 <p align="center"><sub>The face of the project is Isaac Newton, after Godfrey Kneller's 1689 portrait (public domain), printed as a halftone. Identity: <a href="tools/identity/IDENTITY.md"><code>tools/identity/IDENTITY.md</code></a>.</sub></p>
 
+> [!NOTE]
+> **This is an unofficial enhanced copy** of [ry-diffusion/Bergamota](https://github.com/ry-diffusion/Bergamota) with extra changes for Windows, charging, heat and GPU use. What differs, what works and what does not: [docs/ENHANCED.md](docs/ENHANCED.md).
+
 ---
 
 The Poco F1 boots the **unmodified iOS 18.7.8 userland of the iPhone XR** (`iPhone11,8`) to SpringBoard. It runs from its own UFS storage and is driven from a Mac over USB. Four parts make that work, each named after a piece of the bergamot tree:
