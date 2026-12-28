@@ -2,7 +2,7 @@
   <img src="tools/identity/icon-512.png" width="168" alt="Bergamota">
 </p>
 
-<h1 align="center">Bergamota Project</h1>
+<h1 align="center">Bergamota Enhanced</h1>
 
 <p align="center">
   <b>Apple's iOS 18 on a Poco F1</b><br>
@@ -11,9 +11,9 @@
 
 <p align="center">
   <img alt="iOS 18.7.8" src="https://img.shields.io/badge/iOS-18.7.8-1a5933?style=flat-square">
-  <img alt="SpringBoard" src="https://img.shields.io/badge/SpringBoard-booting-d7e98a?style=flat-square">
+  <img alt="SpringBoard" src="https://img.shields.io/badge/SpringBoard-GPU%20(Crimson)-d7e98a?style=flat-square">
   <img alt="Kernel" src="https://img.shields.io/badge/kernel-Heartwood-161616?style=flat-square">
-  <img alt="Host" src="https://img.shields.io/badge/host-macOS-555?style=flat-square">
+  <img alt="Host" src="https://img.shields.io/badge/host-macOS%20%7C%20Windows%20%2B%20WSL-555?style=flat-square">
 </p>
 
 <p align="center"><sub>The face of the project is Isaac Newton, after Godfrey Kneller's 1689 portrait (public domain), printed as a halftone. Identity: <a href="tools/identity/IDENTITY.md"><code>tools/identity/IDENTITY.md</code></a>.</sub></p>
@@ -23,13 +23,13 @@
 
 ---
 
-The Poco F1 boots the **unmodified iOS 18.7.8 userland of the iPhone XR** (`iPhone11,8`) to SpringBoard. It runs from its own UFS storage and is driven from a Mac over USB. Four parts make that work, each named after a piece of the bergamot tree:
+The Poco F1 boots the **unmodified iOS 18.7.8 userland of the iPhone XR** (`iPhone11,8`) to SpringBoard. It runs from its own UFS storage and is driven over USB from a Mac, or from a Windows PC with WSL. Four parts make that work, each named after a piece of the bergamot tree:
 
 | | Part | What it does | Where |
 | --- | --- | --- | --- |
 | 🍋 | **Bergamota** | The macOS control plane. It shows phone status and the live kernel log, builds boot images, and runs the boot and flash queue. A second-screen Control Plane view also handles sideloading and media upload. | [`apps/Bergamota`](apps/Bergamota) |
-| 🌿 | **Enxerto** | The bootloader ("graft"). Qualcomm ABL starts it from the `boot` partition. It inflates the kernel with the MMU on, hands it a device tree and boots it. It also has its own fastboot and an off-mode charging screen. | [`enxerto/`](enxerto) |
-| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus our patches for the Snapdragon 845 hardware. It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
+| 🌿 | **Enxerto** | The bootloader ("graft"). Qualcomm ABL starts it from the `boot` partition. It inflates the kernel with the MMU on, hands it a device tree and boots it. It also has its own fastboot and an off-mode charging screen with battery and CPU temperature, which a PC can reach over fastboot without pressing buttons. | [`enxerto/`](enxerto) |
+| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus the patches for the Snapdragon 845 hardware, and one for USB on Windows. It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
 | 🏴 | **Renegade** | The patcher. It rewrites every arm64e Mach-O and the whole dyld shared cache so they run on a CPU without pointer authentication. It then builds the flashable iOS root image. | [`tools/renegade`](tools/renegade) |
 
 > [!WARNING]
@@ -48,27 +48,36 @@ Qualcomm ABL (stock, unlocked)
 <p align="center">
   <img src="docs/assets/enxerto-boot.png" width="216" alt="Enxerto boot screen">&nbsp;&nbsp;
   <img src="docs/assets/enxerto-fastboot.png" width="216" alt="Bergamota fastboot">&nbsp;&nbsp;
-  <img src="docs/assets/enxerto-charge.png" width="216" alt="Off-mode charging">
+  <img src="docs/assets/enxerto-charge.png" width="216" alt="Off-mode charging with temperature and fastboot cards">
 </p>
-<p align="center"><sub>Enxerto's screens, rendered by its host test: boot, Bergamota fastboot, off-mode charging</sub></p>
+<p align="center"><sub>Enxerto's screens, rendered by its host test: boot, Bergamota fastboot, and this copy's charging screen. The battery temperature turns red when it is hot, and the FASTBOOT card shows whether a PC is connected.</sub></p>
 
 ## Status
 
+State of this copy on one Poco F1, December 2026:
+
 | Area | State |
 | --- | --- |
-| iOS | 18.7.8 (22H352) to **SpringBoard and the home screen**, with Safari, Settings and the other stock apps registered |
+| iOS | 18.7.8 (22H352) to **SpringBoard and the home screen**. Settings opens; Notes, Messages, FaceTime, App Store and TV stay on a blank screen, and Safari crashes |
 | CPU | All 8 cores (4× A55 + 4× A75). Instead of pointer authentication, the code is rewritten by Renegade |
-| Display | 1080×2246 panel, iOS renders at @3x; page flipping on the MDP. **CPU rendering**, no GPU yet |
+| Display | 1080×2246 panel, iOS renders at @3x; page flipping on the MDP |
+| GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): backboardd and SpringBoard. Swiping the home screen: about 28 to 44 fps, against about 8 fps with CPU rendering |
 | Touch / buttons | Novatek NT36672A (bit-banged I²C), power and volume keys over SPMI |
-| USB | CDC-ECM Ethernet: SSH at `root@192.168.7.2`, live kernel log on UDP 5140, internet shared from the Mac |
-| Battery | Real fuel gauge and charger state; the off-mode charging screen lives in Enxerto |
-| Kernel | Heartwood on **xnu-11215.81.4** since 2026-10-23 (it was xnu-8796, the iOS 16 generation, before that) |
-| Working on | GPU acceleration on the Adreno 630 (OpenGL ES over Mesa freedreno, then Metal) |
-| Not working | Wi-Fi, cellular, Bluetooth, audio, camera, sensors, SEP / Face ID, GPU acceleration |
+| USB | CDC-ECM Ethernet, **also recognised by Windows**: SSH at `root@192.168.7.2`, live kernel log on UDP 5140 |
+| Battery | Real fuel gauge and charger state. The off-mode charging screen shows battery and CPU temperature |
+| Heat | Reached 50 °C before `linkd` and `siriactionsd` were turned off, and still gets warm: 44 to 47 °C after a few minutes of testing |
+| Kernel | Heartwood on **xnu-11215.81.4** |
+| Not enabled here | Wi-Fi: the driver is in the kernel and worked for the original project, but it is untested in this copy |
+| Not working | Cellular, Bluetooth, SEP / Face ID. Audio, camera and sensors are untested here |
+
+The changes and their known problems are listed in [docs/ENHANCED.md](docs/ENHANCED.md).
 
 ## Getting started
 
-You need a Mac (the Renegade root step also runs on Linux, see 3b), a Poco F1 with an **unlocked bootloader**, and a backup of its partitions (see [`NOTES.md`](NOTES.md)).
+> [!NOTE]
+> **On Windows** this copy was installed and used without a Mac: WSL (Ubuntu) for the root image and Enxerto, `fastboot` for flashing, [usbipd-win](https://github.com/dorssel/usbipd-win) to pass the phone's USB network to WSL for SSH, and GitHub's macOS runners for what needs Xcode. The Bergamota app is macOS only. Build the root image with [`tools/renegade-rs`](tools/renegade-rs) (`renegade-rs root-ipsw IPSW OUT.simg --tools berga-tools.zip --ssh-key KEY.pub`): unlike `renegade root` (3, 3b) it needs no root rights and no HFS+ kernel module, which WSL lacks. It does not install Crimson, so that is added afterwards.
+
+You need a Mac or the Windows setup above, a Poco F1 with an **unlocked bootloader**, and a backup of its partitions (see [`NOTES.md`](NOTES.md)).
 
 ```sh
 brew install --cask android-platform-tools
@@ -87,12 +96,12 @@ python3 tools/extract-dtb.py backup/boot.img dtb/beryllium --live dtb/beryllium/
 
 Without `--live`, it lists every blob (model, `qcom,msm-id`, `qcom,board-id`) and you choose with `--pick N`. `dtb/` and `backup/` are git-ignored, because they hold your phone's serial and calibration data. Enxerto's `build.sh` reads `dtb/beryllium/dtb`, or takes the path from `DTB=`.
 
-**1. Heartwood (the kernel).** `develop` builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners:
+**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have the Windows USB patch (1158):
 
 ```sh
-gh workflow run xnu.yml -R ry-diffusion/Bergamota -r develop
-gh run list -R ry-diffusion/Bergamota -b develop -L 1                       # wait for it, ~20 min
-gh run download <RUN_ID> -R ry-diffusion/Bergamota -n xnu-kernel -D xnu/out-develop
+gh workflow run xnu.yml -R YOUR_NAME/Bergamota-Enhanced -r enhanced
+gh run list -R YOUR_NAME/Bergamota-Enhanced -b enhanced -L 1                       # wait for it, ~20 min
+gh run download <RUN_ID> -R YOUR_NAME/Bergamota-Enhanced -n xnu-kernel -D xnu/out-develop
 ```
 
 For a local single-file compile check before spending a CI run, see `tools/xnu-cc.py` and `docs/XNU11215_MIGRATION.md`.
@@ -105,7 +114,7 @@ ipsw img4 im4p extract research/ipsw-x/dt/Firmware/all_flash/DeviceTree.d22ap.im
 python3 tools/mkadt.py enxerto/out/beryllium-hi-3x.adt --board beryllium --highmem --display-scale 3
 ```
 
-**2b. GPU firmware (optional, for the Adreno 630).** It goes into the ADT, so nothing is written to the iOS root. It is Qualcomm's, so keep it out of git:
+**2b. GPU firmware (needed for GPU rendering).** It goes into the ADT, so nothing is written to the iOS root. It is Qualcomm's, so keep it out of git:
 
 ```sh
 # a630_gmu.bin + a630_sqe.fw from linux-firmware (qcom/), the zap from sdm845-mainline/firmware-xiaomi-beryllium
@@ -175,14 +184,17 @@ tools/renegade/renegade fetch-tools --zip research/berga-tools-out/berga-tools.z
 
 `package.sh` takes only an allowlist of files, refuses anything that looks like firmware, an image or a dump, refuses binaries that link anything but system libraries by path, and reads the finished zip back against its manifest. Publishing is `gh release create berga-tools-vN research/berga-tools-out/berga-tools.zip research/berga-tools-out/berga-tools.zip.sha256 --prerelease` (`BERGA_TOOLS_VERSION=N` when packaging). From berga-tools-v2 the zip also carries the dropbear/dash/toybox SSH binaries of `research/ssh-build/out/` (third-party, built by `tools/ssh/build.sh`, license texts in `LICENSES/`): dash is the image's `/bin/sh`, which the first-boot job (app registration, jailbreak post-install) needs, so a Linux build without them fails `verify`.
 
+**3d. Less background load (optional).** `tools/renegade/launchd_quiet.py` turns off the two services that kept the phone hot, and can start SpringBoard on the GPU. How to use and undo it: [docs/ENHANCED.md](docs/ENHANCED.md#build).
+
+**3e. Crimson (GPU rendering).** It is a separate project with its own build: [ry-diffusion/Crimson](https://github.com/ry-diffusion/Crimson); this copy was tested with commit `2d7455b9`. Without it iOS draws on the CPU.
+
 **4. Enxerto (the boot image).** Pack the kernel, the ADT and the boot-args into an Enxerto boot image. It also takes the Apple logo for the boot screen from your root image, so it is never committed:
 
 ```sh
 # plain iOS
 DTB=dtb/beryllium/dtb tools/renegade/mkboot-full.sh xnu/out-develop/kernel.development.bergamota \
     enxerto/out/beryllium-hi-3x.adt enxerto/out/enxerto-boot-develop.img
-# with the GPU kept up (bergamotagpu=8) and its firmware ADT, as in our tests
-CMDLINE="$(sed -n 's/^CMDLINE=${CMDLINE:-"\(.*\)"}$/\1/p' tools/renegade/mkboot-full.sh) bergamotagpu=8 ufslogsecs=1" \
+# with the GPU firmware; the default boot-args already keep the GPU up (bergamotagpu=8)
 DTB=dtb/beryllium/dtb tools/renegade/mkboot-full.sh xnu/out-develop/kernel.development.bergamota \
     enxerto/out/beryllium-hi-3x-gpu.adt enxerto/out/enxerto-boot-develop-gpu.img
 ```
@@ -198,9 +210,25 @@ apps/Bergamota/scripts/bergamota enqueue enxerto/out/enxerto-boot-develop-gpu.im
 
 The first boot takes a few minutes while the first-boot job registers the apps. Then `ssh root@192.168.7.2`. On iOS with an xnu-11215 kernel, `bergamotareboot fastboot` and `bergamotareboot bergamota` get you back to fastboot without the buttons.
 
+From this copy's charging screen (phone off, cable in) a PC can do the same:
+
+```sh
+fastboot devices                                   # the charging screen shows up as bergamota0002
+fastboot -s bergamota0002 reboot bootloader        # the phone's own fastboot
+fastboot -s bergamota0002 reboot                   # start iOS
+```
+
+Without the Bergamota app, the root image can be flashed from the phone's own fastboot. **This erases Android's user data:**
+
+```sh
+fastboot -S 512M flash userdata research/ios18/ios18-root-full.simg
+fastboot boot enxerto/out/enxerto-boot-develop-gpu.img           # try it from RAM first
+fastboot flash boot enxerto/out/enxerto-boot-develop-gpu.img     # only when it works
+```
+
 ## Troubleshooting
 
-**"I unpacked the boot image but there is no DTB."** The Poco F1 boot.img appends the DTBs to the gzipped kernel, so unpackers don't show them. Pull the latest `develop` and, with the phone in OrangeFox:
+**"I unpacked the boot image but there is no DTB."** The Poco F1 boot.img appends the DTBs to the gzipped kernel, so unpackers don't show them. Pull the latest version and, with the phone in OrangeFox:
 
 ```sh
 adb pull /dev/block/by-name/boot backup/boot.img
@@ -234,6 +262,7 @@ It does this for every Mach-O in the root and for all of the dyld shared cache. 
 | `enxerto/` | Enxerto, the bare-metal bootloader (C + asm): loader, inflate, UFS, USB/DWC3, fastboot, PMIC, boot UI |
 | `xnu/patches-11215/` | Heartwood, the XNU patch series (xnu-11215), applied in order by `.github/workflows/xnu.yml`; `xnu/patches/` is the older xnu-8796 series |
 | `tools/renegade/` | Renegade: `pacstrip*`, `fips_rehmac`, root build, HFS+ and sparse-image tools, `dsctools` (shared-cache symbolication) |
+| `tools/renegade/launchd_quiet.py` | Turns off heavy background services and starts SpringBoard on Crimson |
 | `tools/adt-gpufw.py`, `zap-split.py` | GPU firmware into the ADT (`/bergamota-gpu`); split a squashed `.mbn` into `.mdt` + `.bNN` |
 | `tools/bergamota-flash.py` | Delta/full flashing of userdata, boot and logo through Bergamota fastboot |
 | `tools/extract-dtb.py` | Extracts the stock DTBs from a boot.img (also the Poco F1's appended Image.gz-dtb) and picks yours |
@@ -247,5 +276,7 @@ It does this for every Mach-O in the root and for all of the dyld shared cache. 
 Not in git: partition backups, device trees, Apple firmware and root images, or anything with serial numbers or calibration data.
 
 ## Credits
+
+This is an unofficial copy of [ry-diffusion/Bergamota](https://github.com/ry-diffusion/Bergamota), by Moizes Sousa and the Bergamota contributors; nearly everything here is their work. GPU rendering comes from their [Crimson](https://github.com/ry-diffusion/Crimson).
 
 This started as a fork of [ios-sweet](https://github.com/dipa-studio/ios-sweet) (iOS 16 on the Redmi Note 10 Pro). The iOS 16 days of this port are in [`docs/IOS16_README.md`](docs/IOS16_README.md). It is built on Apple's open-source releases (xnu, IOHIDFamily, libpthread, hfs), [BearSSL](https://bearssl.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) and [ipsw](https://github.com/blacktop/ipsw), the Linux kernel's SDM845 drivers for the hardware details, and [OrangeFox Recovery](https://orangefox.download). The sensor plumbing (`/dev/bergamota-sensors`, the backboardd bridge, `docs/SENSORS.md`) is ported from the Galaxy S20 port **Jesvi iOS** / **HakiOS** (kernel part APSL 2.0, userland MIT), which in turn builds on Scion's S9 sensor work. iOS itself is Apple's and is not distributed here.

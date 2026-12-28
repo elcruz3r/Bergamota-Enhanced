@@ -23,7 +23,7 @@ Swiping the home screen measured about 28 to 44 fps, depending on heat and backg
 
 ## Known problems
 
-- Notes and Messages stay on a white screen, Safari crashes, App Store does not open. The cause is being looked for.
+- Notes, Messages, FaceTime, App Store and TV stay on a blank screen, and Safari crashes. The cause is being looked for.
 - No phone calls or mobile data. Bluetooth is off. Wi-Fi is not enabled in this set.
 - Setup is skipped, and "Erase All Content and Settings" is untested: do not use it.
 
