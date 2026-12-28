@@ -48,7 +48,7 @@ Qualcomm ABL (stock, unlocked)
 <p align="center">
   <img src="docs/assets/enxerto-boot.png" width="216" alt="Enxerto boot screen">&nbsp;&nbsp;
   <img src="docs/assets/enxerto-fastboot.png" width="216" alt="Bergamota fastboot">&nbsp;&nbsp;
-  <img src="docs/assets/enxerto-charge.png" width="216" alt="Off-mode charging with temperature and fastboot cards">
+  <img src="docs/assets/enxerto-charge-cards.png" width="216" alt="Off-mode charging with temperature and fastboot cards">
 </p>
 <p align="center"><sub>Enxerto's screens, rendered by its host test: boot, Bergamota fastboot, and this copy's charging screen. The battery temperature turns red when it is hot, and the FASTBOOT card shows whether a PC is connected.</sub></p>
 
