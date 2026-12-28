@@ -16,12 +16,23 @@ enum charge_state {
 	CHARGE_NOT_CHARGING,
 };
 
+enum charge_link {
+	CHARGE_LINK_OFF,	/* fastboot could not start */
+	CHARGE_LINK_WAITING,	/* started, no computer has configured it */
+	CHARGE_LINK_UP,
+};
+
 struct charge_view {
 	enum charge_state state;
 	unsigned soc;		/* percent 0..100 */
 	unsigned mv;		/* battery voltage, 0 = unknown */
 	int ma;			/* current magnitude source: >0 charging; shown as |ma| */
 	int ma_valid;
+	int dc;			/* battery temperature, 0.1 C */
+	int dc_valid;
+	int cpu_dc;		/* hottest CPU sensor, 0.1 C (charge_mode.c) */
+	int cpu_dc_valid;
+	enum charge_link link;	/* fastboot over USB (charge_mode.c) */
 };
 
 /* Full redraw of the static parts; forgets everything cached. */

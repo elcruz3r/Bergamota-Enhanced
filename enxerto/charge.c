@@ -13,14 +13,21 @@
 #define PCT_GAP		18
 #define IN_X		96
 #define IN_W		(FB_W - 2 * IN_X)
-#define STATUS_Y	(STAGE_PANEL_Y + 40)
+#define STATUS_Y	(STAGE_PANEL_Y + 24)
 #define SEGS		20			/* the charge bar: 5 % a segment */
 #define SEG_GAP		8
 #define SEG_W		((IN_W - (SEGS - 1) * SEG_GAP) / SEGS)
 #define SEG_H		28
 #define SEG_X		((FB_W - SEGS * SEG_W - (SEGS - 1) * SEG_GAP) / 2)
-#define BAR_Y		(STATUS_Y + 66)
-#define NOTICE_Y	(BAR_Y + SEG_H + 30)
+#define BAR_Y		(STATUS_Y + 54)
+#define CARD_Y		(BAR_Y + SEG_H + 20)
+#define CARD_H		98
+#define CARD_GAP	16
+#define CARD_W		((SEGS * SEG_W + (SEGS - 1) * SEG_GAP - 2 * CARD_GAP) / 3)
+#define CARD_BG		0xff262624U	/* a step above the ink */
+#define CARD_AMBER	0xffffc45cU
+#define DOT		16
+#define NOTICE_Y	(CARD_Y + CARD_H + 14)
 #define HINT_Y		(FB_H - 150)
 #define DIAG_Y		(FB_H - 96)
 
@@ -30,8 +37,8 @@ static int cur_valid;			/* numerals/pill/bar/status cache valid */
 static unsigned cur_soc;
 static enum charge_state cur_state;
 static int cur_avail, cur_low, cur_segs;
-static char cur_status[STR_MAX], cur_notice[STR_MAX], cur_diag[2][STR_MAX];
-static uint32_t cur_notice_fg;
+static char cur_status[STR_MAX], cur_card[3][STR_MAX], cur_notice[STR_MAX], cur_diag[2][STR_MAX];
+static uint32_t cur_notice_fg, cur_card_color[3];
 
 static void copy(char *d, const char *s)
 {
@@ -177,6 +184,44 @@ void charge_ui_splash(void)
 	art_text_centered(ART_MONO30, STATUS_Y, ID_PAPER, "Charging");
 }
 
+/* ---- the cards: battery, CPU, fastboot ---- */
+
+static void card(int i, const char *label, const char *value, uint32_t color, int dot)
+{
+	int x = SEG_X + i * (CARD_W + CARD_GAP), tw = art_text_w(ART_MONO30, value), dw = dot ? DOT + 12 : 0;
+
+	if (cur_valid && color == cur_card_color[i] && same(value, cur_card[i]))
+		return;
+	art_rrect(x, CARD_Y, CARD_W, CARD_H, 14, CARD_BG);
+	art_text(ART_MONO22, x + (CARD_W - art_text_w(ART_MONO22, label)) / 2, CARD_Y + 14, STAGE_MUTED, label);
+	x += (CARD_W - tw - dw) / 2;
+	if (dot)
+		art_rrect(x, CARD_Y + 50 + (art_text_h(ART_MONO30) - DOT) / 2, DOT, DOT, DOT / 2, color);
+	art_text(ART_MONO30, x + dw, CARD_Y + 50, color, value);
+	copy(cur_card[i], value);
+	cur_card_color[i] = color;
+}
+
+/* 0.1 C; lime, amber from `warm`, red from `hot` */
+static void temp_card(int i, const char *label, int valid, int dc, int warm, int hot)
+{
+	char t[16];
+	struct sb b = { t, 0, sizeof t };
+	unsigned a = (unsigned)(dc < 0 ? -dc : dc);
+
+	t[0] = 0;
+	if (!valid) {
+		card(i, label, "--", STAGE_MUTED, 0);
+		return;
+	}
+	sb_str(&b, dc < 0 ? "-" : "");
+	sb_u(&b, a / 10);
+	sb_str(&b, ".");
+	sb_u(&b, a % 10);
+	sb_str(&b, " C");
+	card(i, label, t, dc >= hot ? STAGE_ALERT : dc >= warm ? CARD_AMBER : ID_LIME, 0);
+}
+
 void charge_ui_update(const struct charge_view *v)
 {
 	char digits[8], status[STR_MAX], volt[12], amp[12];
@@ -233,6 +278,10 @@ void charge_ui_update(const struct charge_view *v)
 		parts_line(STATUS_Y, ART_MONO30, scol, parts, np);
 		copy(cur_status, status);
 	}
+	temp_card(0, "BATTERY", avail && v->dc_valid, v->dc, 400, 450);
+	temp_card(1, "CPU", v->cpu_dc_valid, v->cpu_dc, 650, 800);
+	card(2, "FASTBOOT", v->link == CHARGE_LINK_UP ? "Connected" : v->link == CHARGE_LINK_WAITING ? "Waiting" : "Off",
+	     v->link == CHARGE_LINK_UP ? ID_LIME : STAGE_MUTED, 1);
 	cur_soc = soc;
 	cur_state = v->state;
 	cur_avail = avail;
@@ -275,6 +324,10 @@ void charge_view_from(struct charge_view *v, const struct pmic_batt *b)
 	v->mv = b->mv;
 	v->ma = b->ma;
 	v->ma_valid = b->ma_valid;
+	v->dc = b->dc;
+	v->dc_valid = b->dc_valid;
+	v->cpu_dc = v->cpu_dc_valid = 0;	/* not PMIC readings: the caller adds these */
+	v->link = CHARGE_LINK_OFF;
 	if (!b->valid)
 		v->state = CHARGE_UNAVAILABLE;
 	else if (b->chg == PMIC_CHG_CHARGING)

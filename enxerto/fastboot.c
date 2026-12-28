@@ -10,7 +10,7 @@
 #define FB_PRODUCT	"beryllium"
 #endif
 #define FB_VERSION_BL	"bergamota-2"
-#define FB_SERIAL	"bergamota0001"
+#define FB_SERIAL	"bergamota0002"
 #define FB_PKT		64	/* fastboot packet limit: 4 byte status + 60 */
 
 static int fb_starts(const char *s, const char *p)

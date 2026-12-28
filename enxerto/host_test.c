@@ -2,7 +2,10 @@
  * Render the console and the branded boot screen on the host:
  *   ./out/host_test   ->  out/host.ppm (text console), out/preview/ (boot screen stages)
  */
+#include <assert.h>
 #include <stdio.h>
+#include <string.h>
+#include "msos.h"
 #include "bootui.h"
 #include "console.h"
 #include "fbui.h"
@@ -24,8 +27,21 @@ static void dump(const char *path)
 	fclose(f);
 }
 
+/* Windows ignores the whole descriptor when one length is off by a byte */
+static void msos_test(void)
+{
+	uint8_t b[512];
+
+	assert(msos_string(b) == 18 && b[0] == 18 && b[2] == 'M' && b[14] == '0' && b[16] == MSOS_VENDOR);
+	assert(msos_feature(b, 4) == 40 && b[0] == 40 && b[6] == 4 && !memcmp(b + 18, "WINUSB\0\0", 8));
+	assert(msos_feature(b, 5) == 142 && b[0] == 142 && b[10] == 132 && b[14] == 1 && b[18] == 40 && b[20] == 'D');
+	assert(b[58] == 0 && b[60] == 78 && b[64] == '{' && b[138] == '}' && b[140] == 0 && b[141] == 0);
+	assert(msos_feature(b, 6) == 0);
+}
+
 int main(void)
 {
+	msos_test();
 	con_fb = host_fb;
 	con_clear(BG_BOOT);
 	con_str("ENXERTO", "sweet milestone 2");
@@ -108,10 +124,10 @@ int main(void)
 		const char *name;
 		struct pmic_batt b;
 	} cs[] = {
-		{ "15-charging", { 1, 15, 3612, 1480, 1, 1, PMIC_CHG_CHARGING, 3, 0x04, 0x25 } },
-		{ "62-charging", { 1, 62, 4120, 1100, 1, 1, PMIC_CHG_CHARGING, 3, 0x04, 0x9e } },
-		{ "100-charged", { 1, 100, 4352, 0, 1, 1, PMIC_CHG_FULL, 5, 0x04, 0xff } },
-		{ "8-not-charging", { 1, 8, 3480, -310, 1, 0, PMIC_CHG_NONE, 0, 0, 0x14 } },
+		{ "15-charging", { 1, 15, 3612, 1480, 1, 1, PMIC_CHG_CHARGING, 3, 0x04, 0x25, 385, 1 } },
+		{ "62-charging", { 1, 62, 4120, 1100, 1, 1, PMIC_CHG_CHARGING, 3, 0x04, 0x9e, 467, 1 } },
+		{ "100-charged", { 1, 100, 4352, 0, 1, 1, PMIC_CHG_FULL, 5, 0x04, 0xff, 300, 1 } },
+		{ "8-not-charging", { 1, 8, 3480, -310, 1, 0, PMIC_CHG_NONE, 0, 0, 0x14, -52, 1 } },
 		{ "unavailable", { 0, 0, 0, 0, 0, 1, PMIC_CHG_NONE, 0, 0x04, 0 } },
 	};
 	for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
@@ -120,6 +136,9 @@ int main(void)
 		snprintf(path, sizeof path, "out/preview/charge-%s.ppm", cs[i].name);
 		charge_ui_init();
 		charge_view_from(&v, &cs[i].b);
+		v.cpu_dc = 523 + 100 * (int)i;
+		v.cpu_dc_valid = i != 3;
+		v.link = i == 4 ? CHARGE_LINK_OFF : i & 1 ? CHARGE_LINK_UP : CHARGE_LINK_WAITING;
 		charge_ui_update(&v);
 		charge_ui_diag("pmic ok  msoc b8  chg 3  usbin 1  apsd 04  pon 10",
 			       "wled 07ff/07ff  entered via mode=charger");
@@ -132,6 +151,9 @@ int main(void)
 		charge_ui_update(&v);
 		v.soc = 63;
 		v.mv = 4131;
+		v.link = CHARGE_LINK_UP;
+		v.dc = 431;
+		v.dc_valid = 1;
 		charge_ui_update(&v);
 		charge_ui_notice("fastboot stopped: USB clocks off", 0xffff6a5aU);
 		dump("out/preview/charge-63-notice.ppm");

@@ -31,6 +31,8 @@ struct pmic_batt {
 	unsigned chg_state;	/* raw BATTERY_CHARGER_STATUS_1 [2:0] */
 	unsigned apsd;		/* raw USBIN APSD_RESULT_STATUS (charger type bits), 0 unknown */
 	uint8_t msoc_raw;
+	int dc;			/* battery temperature, 0.1 C; meaningful when dc_valid */
+	int dc_valid;
 };
 
 /* Look at the arbiter. 0 = ready, <0 = unsupported/unmapped (everything else then fails). */
@@ -44,6 +46,13 @@ void pmic_read_batt(struct pmic_batt *b);
 unsigned pmic_keys(void);
 /* PON_REASON1 (bit 4 = USB_CHG, bit 7 = KPDPWR), -1 when unreadable. Informational only. */
 int pmic_pon_reason(void);
+/*
+ * Reboot target ABL reads after a reset: PM8998 PON_SOFT_RB_SPARE bits 7:1 (bit 0 is kept). IMEM alone does not select
+ * fastboot on SDM845 (docs/REBOOT_MODE.md). 0 = written or already right, checked by reading back.
+ */
+#define PMIC_REBOOT_NORMAL	0u
+#define PMIC_REBOOT_BOOTLOADER	2u
+int pmic_reboot_mode(unsigned mode);
 
 /* WLED backlight: raw 12-bit brightness of both strings. */
 int pmic_wled_get(uint16_t v[2]);

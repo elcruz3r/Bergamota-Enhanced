@@ -24,12 +24,14 @@
 #define USBIN_APSD	0x1308	/* APSD_RESULT_STATUS: bit0 SDP, 1 OCP, 2 CDP, 3 DCP, 4 float, 5 QC2, 6 QC3 (smb-reg.h; bergamota_charger.c) */
 #define USBIN_RT	0x1310	/* USBIN INT_RT_STS: bit4 plug-in */
 #define FG_MSOC		0x4009	/* BATT_SOC monotonic SOC, 0..255 */
+#define FG_TEMP		0x4150	/* BATT_INFO battery temperature, 11 bit, 0.25 K (fg-reg.h, fg_get_battery_temp) */
 #define FG_VOLT		0x41a0	/* BATT_INFO voltage, 16 bit */
 #define FG_CURR		0x41a2	/* BATT_INFO current, 16 bit signed, + = discharging */
 
 /* PM8998 PON (SID 0, base 0x800) */
 #define PON_REASON1	0x0808
 #define PON_RT		0x0810
+#define PON_SPARE	0x088f	/* PON_SOFT_RB_SPARE: reboot reason in bits 7:1 */
 
 /* PMI8998 WLED (SID 3): control 0xd800, sink 0xd900 */
 #define WLED_MOD_EN	0xd846
@@ -164,10 +166,10 @@ static int read_word(unsigned sid, unsigned addr, uint16_t *v)
 void pmic_read_batt(struct pmic_batt *b)
 {
 	uint8_t msoc = 0, msoc2 = 1, usb = 0, chg = 0, apsd = 0;
-	uint16_t rv = 0, rc = 0;
+	uint16_t rv = 0, rc = 0, rt = 0;
 	int ok_usb, ok_chg;
 
-	b->valid = b->ma_valid = b->usb_present = b->ma = 0;
+	b->valid = b->ma_valid = b->dc_valid = b->usb_present = b->ma = b->dc = 0;
 	b->soc = b->mv = b->chg_state = b->apsd = b->msoc_raw = 0;
 	b->chg = PMIC_CHG_NONE;
 	if (!sp_ready)
@@ -206,6 +208,10 @@ void pmic_read_batt(struct pmic_batt *b)
 		/* FG: + = discharging, 488.281 uA/bit; here + = charging */
 		b->ma = (int)(-((int64_t)raw * 488281) / 1000000);
 		b->ma_valid = 1;
+	}
+	if (!read_word(SID_PMI8998, FG_TEMP, &rt)) {
+		b->dc = (int)(rt & 0x7ff) * 10 / 4 - 2730;
+		b->dc_valid = b->dc > -400 && b->dc < 1000;	/* an unpowered or missing sensor reads far outside */
 	}
 	b->valid = 1;
 }
@@ -250,6 +256,8 @@ static int write_allowed(unsigned sid, unsigned addr, unsigned len)
 			return 0;
 		}
 	}
+	if (sid == SID_PM8998)
+		return addr == PON_SPARE && len == 1;
 	if (sid != SID_WLED)
 		return 0;
 	switch (addr) {
@@ -302,6 +310,20 @@ int pmic_chg_write(unsigned addr, uint8_t v)
 	if (spmi_write_sid(SID_PMI8998, addr, v, 1))
 		return -1;
 	return !spmi_read(SID_PMI8998, addr, &got) && got == v ? 0 : -1;
+}
+
+int pmic_reboot_mode(unsigned mode)
+{
+	uint8_t old, got;
+
+	if ((!sp_ready && pmic_init()) || spmi_read(SID_PM8998, PON_SPARE, &old))
+		return -1;
+	uint8_t v = (uint8_t)((old & 1u) | mode << 1);
+	if (v == old)
+		return 0;
+	if (spmi_write_sid(SID_PM8998, PON_SPARE, v, 1))
+		return -1;
+	return !spmi_read(SID_PM8998, PON_SPARE, &got) && got == v ? 0 : -1;
 }
 
 int pmic_wled_get(uint16_t v[2])

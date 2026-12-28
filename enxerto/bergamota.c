@@ -25,6 +25,7 @@
 #include "fdt.h"
 #include "loader.h"
 #include "mmu.h"
+#include "pmic.h"
 #include "storage.h"
 #include "ufs.h"
 #include "usb_dwc3.h"
@@ -146,14 +147,19 @@ static uint64_t smc(uint64_t fn)
 	return x0;
 }
 
-/* Like shim.c reset(): IMEM restart reason, PSCI SYSTEM_RESET, PS_HOLD as the fallback. */
+/* As the kernel (patch 0137): PON reboot reason, IMEM restart reason, PS_HOLD, then PSCI SYSTEM_RESET as the fallback. */
 static void __attribute__((noreturn)) hw_reset(uint32_t reason)
 {
 	usb_dwc3_stop();
+	/* always written, so that an old reason cannot stick */
+	if (pmic_reboot_mode(reason == RESTART_BOOTLOADER ? PMIC_REBOOT_BOOTLOADER : PMIC_REBOOT_NORMAL))
+		con_str("RESET", "PON reboot reason not written");
 	*(volatile uint32_t *)IMEM_RESTART_REASON = reason;
 	__asm__ volatile("dsb sy" ::: "memory");
-	smc(PSCI_SYSTEM_RESET);
 	*(volatile uint32_t *)PSHOLD = 0;
+	__asm__ volatile("dsb sy" ::: "memory");
+	delay_ms(2000);
+	smc(PSCI_SYSTEM_RESET);
 	for (;;)
 		__asm__ volatile("wfe");
 }
@@ -163,6 +169,20 @@ static void __attribute__((noreturn)) hw_reset(uint32_t reason)
 static struct fb *g_fb;
 static uint64_t ui_last_ms, ui_start_ms;
 static uint64_t buf_base, buf_size;
+static int (*bg_step)(int op);	/* another screen is up (set at run time: no ABS64 relocation) */
+static int bg_quit;
+
+/* The fastboot screen takes over from the screen we were serving behind. */
+static void bg_leave(void)
+{
+	int (*step)(int) = bg_step;
+
+	if (!step)
+		return;
+	bg_step = 0;
+	step(BG_LEAVE);
+	fbui_init(entry_why);
+}
 
 /* no lookup table of string pointers (ABS64 relocations): keep this a real switch */
 __attribute__((optimize("no-tree-switch-conversion")))
@@ -370,6 +390,11 @@ static void ui_update(void)
 /* Cheap enough to call from every wait loop: updates at most every 250 ms. */
 static void ui_tick(void)
 {
+	if (bg_step) {
+		if (!g_fb || (g_fb->op_kind == FB_OP_NONE && !g_fb->dl_want))
+			return;
+		bg_leave();
+	}
 	uint64_t t = ms_now();
 	if (t - ui_last_ms < 250)
 		return;
@@ -393,6 +418,8 @@ static void p_charger(void *ctx, int raw, char *buf, unsigned n)
 static int t_recv_cmd(void *ctx, char *buf, unsigned max)
 {
 	(void)ctx;
+	if (bg_quit)
+		return FB_EOF;
 	return usb_dwc3_cmd_poll(buf, max);
 }
 
@@ -423,6 +450,14 @@ static void p_idle(void *ctx, struct fb *fb)
 {
 	(void)ctx;
 	(void)fb;
+	if (bg_step) {
+		int r = bg_step(BG_POLL);
+		if (r == BG_QUIT)
+			bg_quit = 1;
+		else if (r == BG_FASTBOOT)
+			bg_leave();
+		return;
+	}
 	ui_tick();
 }
 
@@ -468,6 +503,7 @@ static void p_boot(void *ctx, const uint8_t *img, uint64_t len)
 	const char *why = payload_range(img, len, &lo, &hi);
 
 	(void)ctx;
+	bg_leave();
 	if (why)
 		boot_failed(why);
 	fbui_status("BOOTING PAYLOAD", "stopping USB, handing over", 1000, TEXT);
@@ -480,6 +516,7 @@ static void p_boot(void *ctx, const uint8_t *img, uint64_t len)
 static void p_reboot(void *ctx, int mode)
 {
 	(void)ctx;
+	bg_leave();
 	fbui_status("REBOOTING", mode ? "to the bootloader" : "", FBUI_NOBAR, LABEL);
 	con_str("RESET", mode ? "reboot-bootloader" : "reboot");
 	delay_ms(300);		/* the OKAY has completed on the wire; give the host a moment */
@@ -800,13 +837,19 @@ static const char *pick_buffer(uintptr_t dtb)
 	return 0;
 }
 
-const char *bergamota_fastboot(uintptr_t dtb)
+const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op))
 {
 	static struct fb fb;
 	static struct fb_transport tr;
 	static struct fb_platform pl;
-	fbui_init(entry_why);
-	fbui_status("STARTING", "", FBUI_NOBAR, LABEL);
+	bg_quit = 0;
+	bg_step = step;
+	if (step) {
+		set_entry("charging");
+	} else {
+		fbui_init(entry_why);
+		fbui_status("STARTING", "", FBUI_NOBAR, LABEL);
+	}
 	con_str("ENXERTO", "Bergamota fastboot " BOARD_NAME);
 	const char *why = pick_buffer(dtb);
 
@@ -851,8 +894,9 @@ const char *bergamota_fastboot(uintptr_t dtb)
 	fb_init(&fb, &tr, &pl);
 	g_fb = &fb;
 	ui_last_ms = ms_now();
-	ui_update();
+	if (!bg_step)
+		ui_update();
 	fb_run(&fb);
 	usb_dwc3_stop();
-	return "fastboot ended";
+	return bg_quit ? 0 : "fastboot ended";
 }

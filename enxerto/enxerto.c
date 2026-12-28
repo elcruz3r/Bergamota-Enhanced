@@ -404,7 +404,7 @@ void enxerto_main(uint64_t dtb)
 	 */
 	if (bergamota_wanted(dtb)) {
 		stage = "fastboot";
-		const char *fwhy = bergamota_fastboot(dtb);
+		const char *fwhy = bergamota_fastboot(dtb, 0);
 		con_skip();
 		con_str("FASTBOOT", fwhy);
 		con_str("NEXT", "legacy loader/diagnostics in 30 s");

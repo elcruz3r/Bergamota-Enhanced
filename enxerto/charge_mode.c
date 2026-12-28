@@ -14,10 +14,11 @@
 #include "fbui.h"
 #include "fdt.h"
 #include "pmic.h"
+#include "usb_dwc3.h"
 #include "usb_power.h"
 
 #define POLL_MS		40
-#define BATT_MS		5000
+#define BATT_MS		2000
 #define IDLE_MS		20000
 #define HOLD_MS		2000
 #define BLACK		0xff000000U
@@ -123,10 +124,48 @@ static void draw_diag(void)
 	charge_ui_diag(l0, l1);
 }
 
+/*
+ * SDM845 TSENS0, read only (reg in the DTB, tsens2xxx.c): TRDY bit 3 = first round done, Sn_STATUS bit 21 = valid,
+ * [11:0] signed 0.1 C. Sensors 1-4 are the A55 cores, 7-10 the A75 cores. Only here, never on the way to iOS.
+ */
+#define TSENS0_TM	0x0c263000UL
+#define TSENS_CPUS	0x79eu
+
+static int cpu_temp(int *dc)
+{
+	int ok = 0;
+
+	if (!(*(volatile uint32_t *)(TSENS0_TM + 0xe4) & 8))
+		return 0;
+	for (unsigned i = 0; i < 11; i++) {
+		if (!(TSENS_CPUS >> i & 1))
+			continue;
+		uint32_t s = *(volatile uint32_t *)(TSENS0_TM + 0xa0 + 4 * i);
+		int t = (int)(s & 0xfff) - (s & 0x800 ? 4096 : 0);
+		if (!(s & 1u << 21) || t < -400 || t > 1500)
+			continue;
+		if (!ok || t > *dc)
+			*dc = t;
+		ok = 1;
+	}
+	return ok;
+}
+
+/* The controller is told VBUS is always there and never sees an unplug: ask the charger too. */
+static enum charge_link link_now(void)
+{
+	enum usb_state st = usb_dwc3_state();
+
+	return st == USB_ST_DOWN ? CHARGE_LINK_OFF :
+	       st == USB_ST_CONFIGURED && batt.usb_present ? CHARGE_LINK_UP : CHARGE_LINK_WAITING;
+}
+
 static void refresh(void)
 {
 	pmic_read_batt(&batt);
 	charge_view_from(&view, &batt);
+	view.cpu_dc_valid = cpu_temp(&view.cpu_dc);
+	view.link = link_now();
 	if (screen_on || !pixel_blank) {
 		charge_ui_update(&view);
 		draw_diag();
@@ -200,16 +239,10 @@ static void wake(void)
 
 static char notice_buf[96];
 
-static void enter_fastboot(uintptr_t dtb)
+static void fastboot_failed(const char *why)
 {
 	struct sb nb = { notice_buf, 0, sizeof notice_buf };
-	const char *why;
 
-	charge_ui_notice("Starting fastboot...", TEXT);
-	usb_power_up();
-	why = bergamota_fastboot(dtb);	/* returns only when it could not start / ended */
-	charge_ui_init();
-	charge_ui_update(&view);
 	notice_buf[0] = 0;
 	sb_str(&nb, "fastboot stopped: ");
 	sb_str(&nb, why ? why : "?");
@@ -217,78 +250,118 @@ static void enter_fastboot(uintptr_t dtb)
 	draw_diag();
 }
 
+static void enter_fastboot(uintptr_t dtb)
+{
+	const char *why;
+
+	charge_ui_notice("Starting fastboot...", TEXT);
+	usb_power_up();
+	why = bergamota_fastboot(dtb, 0);	/* returns only when it could not start / ended */
+	charge_ui_init();
+	charge_ui_update(&view);
+	fastboot_failed(why);
+}
 
 /* ---- main loop ---- */
 
+static uint64_t last_poll, last_batt, last_input, pw_t0;
+static unsigned raw_prev, stable, pw, vd;
+static int pw_woke, keys_ok, key_errs, no_keys_told;
+
+/* One pass, at most every POLL_MS and without waiting: USB is served between two calls (bergamota.h). */
+static int charge_step(int op)
+{
+	uint64_t t = ms_now();
+
+	if (op == BG_LEAVE) {
+		if (!screen_on)
+			wake();
+		return BG_STAY;
+	}
+	if (t - last_poll < POLL_MS)
+		return BG_STAY;
+	last_poll = t;
+
+	/* keys: a new state counts after two equal samples (40 ms) */
+	unsigned raw = pmic_keys();
+	if (raw & PMIC_KEY_ERR) {
+		if (++key_errs >= 5 && !keys_ok && !no_keys_told) {
+			/* no input possible: keep the screen on and tell the user how to leave */
+			no_keys_told = 1;
+			charge_ui_notice("keys unavailable: hold Power 10 s to restart", FBUI_ERR_COLOR);
+		}
+	} else {
+		key_errs = 0;
+		keys_ok = 1;
+		stable = raw == raw_prev ? stable + 1 : 0;
+		raw_prev = raw;
+		if (stable >= 1) {
+			unsigned npw = raw & PMIC_KEY_POWER, nvd = raw & PMIC_KEY_VOLDN;
+			int fastboot = 0;
+
+			if (npw && !pw) {		/* power pressed */
+				pw_t0 = t;
+				pw_woke = !screen_on;
+				last_input = t;
+				if (!screen_on)
+					wake();
+			} else if (!npw && pw) {	/* power released */
+				last_input = t;
+				if (t - pw_t0 < HOLD_MS && !pw_woke && screen_on)
+					blank();
+			}
+			if (nvd && !vd) {		/* volume down pressed */
+				last_input = t;
+				if (!screen_on)
+					wake();
+				else
+					fastboot = 1;
+				raw_prev = stable = 0;
+			}
+			pw = npw;
+			vd = nvd;
+			if (fastboot)
+				return BG_FASTBOOT;
+			if (pw && t - pw_t0 >= HOLD_MS) {
+				charge_ui_notice("Starting iOS...", TEXT);
+				return BG_QUIT;
+			}
+		}
+	}
+
+	if (t - last_batt >= BATT_MS || link_now() != view.link) {
+		last_batt = t;
+		enxerto_charger_tick(0);
+		refresh();
+	}
+	if (screen_on && keys_ok && t - last_input >= IDLE_MS)
+		blank();
+	return BG_STAY;
+}
+
 void charge_run(uintptr_t dtb)
 {
-	uint64_t t = ms_now(), last_batt = t - BATT_MS, last_input = t, pw_t0 = 0;
-	unsigned raw_prev = 0, stable = 0, pw = 0, vd = 0;
-	int pw_woke = 0, keys_ok = 0, key_errs = 0, no_keys_told = 0;
+	const char *why;
+	int r;
 
 	con_str("ENXERTO", "off-mode charging");
 	pmic_rc = pmic_init();
 	backlight_init();
+	con_window(0, -1);	/* the USB log is recorded, not drawn over the charging screen */
 	charge_ui_init();
 	refresh();
-	last_batt = ms_now();
+	last_batt = last_input = ms_now();
 
-	for (;;) {
-		t = ms_now();
-
-		/* keys: a new state counts after two equal samples (40 ms) */
-		unsigned raw = pmic_keys();
-		if (raw & PMIC_KEY_ERR) {
-			if (++key_errs >= 5 && !keys_ok && !no_keys_told) {
-				/* no input possible: keep the screen on and tell the user how to leave */
-				no_keys_told = 1;
-				charge_ui_notice("keys unavailable: hold Power 10 s to restart", FBUI_ERR_COLOR);
+	/* fastboot behind this screen: a laptop on the cable finds the phone without a key press or a re-plug */
+	usb_power_up();
+	why = bergamota_fastboot(dtb, charge_step);
+	if (why) {
+		fastboot_failed(why);
+		while ((r = charge_step(BG_POLL)) != BG_QUIT)
+			if (r == BG_FASTBOOT) {
+				enter_fastboot(dtb);
+				last_input = ms_now();
 			}
-		} else {
-			key_errs = 0;
-			keys_ok = 1;
-			stable = raw == raw_prev ? stable + 1 : 0;
-			raw_prev = raw;
-			if (stable >= 1) {
-				unsigned npw = raw & PMIC_KEY_POWER, nvd = raw & PMIC_KEY_VOLDN;
-
-				if (npw && !pw) {		/* power pressed */
-					pw_t0 = t;
-					pw_woke = !screen_on;
-					last_input = t;
-					if (!screen_on)
-						wake();
-				} else if (!npw && pw) {	/* power released */
-					last_input = t;
-					if (t - pw_t0 < HOLD_MS && !pw_woke && screen_on)
-						blank();
-				}
-				if (nvd && !vd) {		/* volume down pressed */
-					last_input = t;
-					if (!screen_on) {
-						wake();
-					} else {
-						enter_fastboot(dtb);
-						last_input = ms_now();
-					}
-					raw_prev = stable = 0;
-				}
-				pw = npw;
-				vd = nvd;
-				if (pw && t - pw_t0 >= HOLD_MS) {
-					charge_ui_notice("Starting iOS...", TEXT);
-					return;
-				}
-			}
-		}
-
-		if (t - last_batt >= BATT_MS) {
-			last_batt = t;
-			enxerto_charger_tick(0);
-			refresh();
-		}
-		if (screen_on && keys_ok && t - last_input >= IDLE_MS)
-			blank();
-		delay_ms(POLL_MS);
 	}
+	con_window(0, 0);
 }

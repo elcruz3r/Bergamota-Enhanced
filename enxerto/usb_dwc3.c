@@ -18,6 +18,7 @@
  */
 #include <stdint.h>
 #include "board.h"
+#include "msos.h"
 #include "usb_dwc3.h"
 
 #define GCC_BASE		0x00100000UL
@@ -433,7 +434,7 @@ static void ud_stall(void)
 
 static const uint8_t dev_desc[18] = {
 	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
-	0xd1, 0x18, 0xe0, 0x4e, 0x00, 0x01, 1, 2, 3, 1,
+	0xd1, 0x18, 0xe0, 0x4e, 0x00, 0x02, 1, 2, 3, 1,	/* 2.00: Windows caches "no MS OS descriptors" per release */
 };
 static const uint8_t dev_qual[10] = { 10, 6, 0x00, 0x02, 0, 0, 0, 64, 1, 0 };
 static const uint8_t cfg_desc[32] = {
@@ -444,7 +445,7 @@ static const uint8_t cfg_desc[32] = {
 };
 static const char str_mfr[] = "Bergamota";
 static const char str_prod[] = "Bergamota fastboot";
-static const char str_ser[] = "bergamota0001";
+static const char str_ser[] = "bergamota0002";
 
 static unsigned ud_string(unsigned idx, volatile uint8_t *out)
 {
@@ -453,6 +454,8 @@ static unsigned ud_string(unsigned idx, volatile uint8_t *out)
 		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;	/* en-US */
 		return 4;
 	}
+	if (idx == 0xee)
+		return msos_string(out);
 	s = idx == 1 ? str_mfr : idx == 2 ? str_prod : idx == 3 ? str_ser : 0;
 	if (!s)
 		return 0;
@@ -512,7 +515,10 @@ static void ud_setup(void)
 	usb_info.setups++;
 	note();
 	ud.data_in = (type & 0x80) != 0;
-	if ((type & 0x60) != 0) {		/* no class / vendor requests */
+	if ((type & 0xe0) == 0xc0 && req == MSOS_VENDOR) {
+		n = msos_feature(data, index);
+		ok = n != 0;
+	} else if ((type & 0x60) != 0) {	/* no other class / vendor requests */
 		ok = 0;
 	} else if (req == 6) {			/* GET_DESCRIPTOR */
 		switch (value >> 8) {
