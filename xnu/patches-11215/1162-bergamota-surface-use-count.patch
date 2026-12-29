@@ -1,0 +1,137 @@
+1162: IOSurface use counts
+
+The calls were stubs, so a video player reused pictures before they were shown and videos jumped back and forth. Boot-arg
+bergamotasurfuse=0 turns it off.
+
+--- a/iokit/Kernel/arm/BergamotaSurface.cpp
++++ b/iokit/Kernel/arm/BergamotaSurface.cpp
+@@ -85,6 +85,7 @@
+ #define BERGAMOTA_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define BERGAMOTA_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define BERGAMOTA_SURFACE_STATE_ACCEL       0x8     /* u16 accelerator id, u16 sub id */
++#define BERGAMOTA_SURFACE_STATE_USE         0x18    /* u32 users of category 0, u32 of category 1 */
+ #define BERGAMOTA_SURFACE_STATE_VSEED       0x20    /* u32 values seed */
+ #define BERGAMOTA_SURFACE_STATE_YCBCR       0x24    /* u32 */
+ #define BERGAMOTA_SURFACE_STATE_VSIZE       0x28    /* u32 room the values need when fetched, 0: none */
+@@ -741,6 +742,15 @@
+ }
+ 
+ /* Per-client mapping of one surface. */
++static uint32_t bergamota_surface_use = 1;          /* bergamotasurfuse */
++
++static void
++bergamota_surface_use_add(BergamotaSurface *s, uint32_t category, int32_t n)
++{
++	OSAddAtomic64((SInt64)n * (1LL << (32 * category)),
++	    (volatile SInt64 *)((uint8_t *)s->state->getBytesNoCopy() + BERGAMOTA_SURFACE_STATE_USE));
++}
++
+ class BergamotaSurfaceRef : public OSObject {
+ 	OSDeclareDefaultStructors(BergamotaSurfaceRef);
+ 
+@@ -750,8 +760,9 @@
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
+ 	bool          detached;     /* trap 4 seen: the framework is releasing this view */
++	uint8_t       use[2];       /* what this view added to the surface's use counts; in the padding: the class keeps its size (kalloc type) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { detached = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { detached = false; use[0] = use[1] = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+@@ -763,6 +774,11 @@
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		for (uint32_t c = 0; c < 2; c++) {
++			if (use[c] != 0) {
++				bergamota_surface_use_add(surface, c, -(int32_t)use[c]);
++			}
++		}
+ 		bergamota_surface_put(surface);
+ 		surface->release();
+ 		surface = NULL;
+@@ -786,9 +802,10 @@
+ 		return false;
+ 	}
+ 	bergamota_surface_init_lock();
++	PE_parse_boot_argn("bergamotasurfuse", &bergamota_surface_use, sizeof(bergamota_surface_use));
+ 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+ 	registerService();
+-	IOLog("BERGAMOTA SURF: IOCoreSurfaceRoot registered\n");
++	IOLog("BERGAMOTA SURF: IOCoreSurfaceRoot registered, use counts %s\n", bergamota_surface_use ? "on" : "off");
+ 	return true;
+ }
+ 
+@@ -817,7 +834,9 @@
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUnuse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(uint32_t id, uintptr_t category, bool up);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -1631,12 +1650,46 @@
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
+-    void *, void *, void *, void *)
++IOSurfaceRootUserClient::useCount(uint32_t id, uintptr_t category, bool up)
+ {
++	if (bergamota_surface_use == 0) {
++		return kIOReturnSuccess;
++	}
++	if (category > 1) {
++		return kIOReturnBadArgument;
++	}
++	BergamotaSurfaceRef *found = NULL;
++	IOLockLock(fLock);
++	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
++		BergamotaSurfaceRef *ref = (BergamotaSurfaceRef *)fRefs->getObject(i);
++		/* up: the live view, else one being released; down: one that has something to give back */
++		if (ref->surface->id == id && (up || ref->use[category] != 0)) {
++			found = ref;
++			if (!ref->detached) {
++				break;
++			}
++		}
++	}
++	if (found != NULL && !(up && found->use[category] == UINT8_MAX)) {
++		found->use[category] += up ? 1 : -1;
++		bergamota_surface_use_add(found->surface, (uint32_t)category, up ? 1 : -1);
++	}
++	IOLockUnlock(fLock);
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++IOSurfaceRootUserClient::trapUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uintptr_t)category, true);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUnuse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uintptr_t)category, false);
++}
++
+ static IOReturn
+ bergamota_surface_seed_out(BergamotaSurface *s, void *seedOut, bool bump)
+ {
+@@ -1758,8 +1811,8 @@
+ }
+ 
+ static IOExternalTrap bergamota_surface_traps[] = {
+-	[kBergamotaSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kBergamotaSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kBergamotaSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUse },
++	[kBergamotaSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnuse },
+ 	[kBergamotaSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kBergamotaSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	/* 4 only detaches (see trapDetach); 5 releases. */

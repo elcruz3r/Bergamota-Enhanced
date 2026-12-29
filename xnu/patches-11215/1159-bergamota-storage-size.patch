@@ -1,0 +1,109 @@
+1159: storage size and ATTR_VOL_OWNER
+
+Settings said "-1 byte of Zero KB used": there is no IOMedia here, so MobileGestalt found no disk0. Publish one with the size of the HFS
+volume, and answer ATTR_VOL_OWNER, which statfs_ext() asks for since iOS 18.4. Services that size the volume (deleted) work again.
+
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -1720,6 +1720,24 @@
+ 
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int bergamota_ufs_rootdev(dev_t *dev);
++uint64_t bergamota_ufs_volume_bytes(void);
++
++/* Bytes of the HFS volume on the root partition (its header, partition offset 1024), or of the partition. */
++uint64_t
++bergamota_ufs_volume_bytes(void)
++{
++	uint8_t h[48];
++	uint64_t part = su.nblocks * UFS_BLOCK;
++	lck_mtx_lock(&bergamota_ufs_lock);
++	int error = ufs_read_blocks(su.first_block, 1);
++	memcpy(h, (const uint8_t *)(su.dma + DMA_BOUNCE) + 1024, sizeof(h));
++	lck_mtx_unlock(&bergamota_ufs_lock);
++	if (error || h[0] != 'H' || (h[1] != '+' && h[1] != 'X')) {
++		return part;
++	}
++	uint64_t bytes = (uint64_t)OSReadBigInt32(h, 40) * OSReadBigInt32(h, 44);
++	return bytes && bytes <= part ? bytes : part;
++}
+ 
+ int
+ bergamota_ufs_rootdev(dev_t *dev)
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -378,6 +378,7 @@
+ 	{.attr = ATTR_VOL_CAPABILITIES, .bits = VFSATTR_BIT(f_capabilities), .size = sizeof(vol_capabilities_attr_t)},
+ 	{.attr = ATTR_VOL_UUID, .bits = VFSATTR_BIT(f_uuid), .size = sizeof(uuid_t)},
+ 	{.attr = ATTR_VOL_MOUNTEXTFLAGS, .bits = 0, .size = sizeof(uint32_t)},
++	{.attr = ATTR_VOL_OWNER, .bits = 0, .size = sizeof(uid_t)},
+ 	{.attr = ATTR_VOL_SPACEUSED, .bits = VFSATTR_BIT(f_bused) | VFSATTR_BIT(f_bsize) | VFSATTR_BIT(f_bfree), .size = sizeof(off_t)},
+ 	{.attr = ATTR_VOL_QUOTA_SIZE, .bits = VFSATTR_BIT(f_quota) | VFSATTR_BIT(f_bsize), .size = sizeof(off_t)},
+ 	{.attr = ATTR_VOL_RESERVED_SIZE, .bits = VFSATTR_BIT(f_reserved) | VFSATTR_BIT(f_bsize), .size = sizeof(off_t)},
+@@ -1591,6 +1592,11 @@
+ 		ATTR_PACK(&ab, vs.f_fssubtype);
+ 		ab.actual.volattr |= ATTR_VOL_FSSUBTYPE;
+ 	}
++	/* BERGAMOTA: statfs_ext() of iOS 18.4 and later asks for it (as xnu-12377 does it) */
++	if (alp->volattr & ATTR_VOL_OWNER) {
++		ATTR_PACK(&ab, mnt->mnt_vfsstat.f_owner);
++		ab.actual.volattr |= ATTR_VOL_OWNER;
++	}
+ 
+ 	/* diagnostic */
+ 	if (!return_valid && (ab.fixedcursor - ab.base) != fixedsize) {
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -802,11 +802,34 @@
+ //
+ 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+ 		extern int bergamota_ufs_rootdev(dev_t *dev);
++		extern uint64_t bergamota_ufs_volume_bytes(void);
+ 		OSSafeReleaseNULL(matching);
+ 		int ufs_error = bergamota_ufs_rootdev(root);
+ 		if (ufs_error) {
+ 			panic("IOFindBSDRoot: BERGAMOTA UFS root %s unavailable: %d", rdBootVar, ufs_error);
+ 		}
++		/*
++		 * There is no IOMedia: MobileGestalt takes the capacity of the phone from "Size" of the
++		 * service whose BSD name is disk0 (Settings said "-1 byte of Zero KB used" without it).
++		 */
++		OSDictionary * props = OSDictionary::withCapacity(3);
++		OSString * bsd = OSString::withCString("disk0");
++		OSNumber * bytes = OSNumber::withNumber(bergamota_ufs_volume_bytes(), 64);
++		IOService * disk = new IOService;
++		if (props && bsd && bytes && disk) {
++			props->setObject(kIOBSDNameKey, bsd);
++			props->setObject("Size", bytes);
++			props->setObject("Whole", kOSBooleanTrue);
++			if (disk->init(props) && disk->attach(IOService::getResourceService())) {
++				disk->setName("disk0");
++				disk->registerService();
++				IOLog("BERGAMOTA UFS: disk0 is %llu bytes\n", bytes->unsigned64BitValue());
++			}
++		}
++		OSSafeReleaseNULL(disk);
++		OSSafeReleaseNULL(bytes);
++		OSSafeReleaseNULL(bsd);
++		OSSafeReleaseNULL(props);
+ 		strlcpy(rootName, rdBootVar, rootNameSize);
+ 		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
+ 		*oflags = 0;
+--- a/bsd/sys/attr.h
++++ b/bsd/sys/attr.h
+@@ -497,13 +497,14 @@
+ #define ATTR_VOL_MOUNTEXTFLAGS                  0x00080000
+ #define ATTR_VOL_FSTYPENAME                     0x00100000
+ #define ATTR_VOL_FSSUBTYPE                      0x00200000
++#define ATTR_VOL_OWNER                          0x00400000
+ #define ATTR_VOL_SPACEUSED                      0x00800000
+ #define ATTR_VOL_QUOTA_SIZE                     0x10000000
+ #define ATTR_VOL_RESERVED_SIZE                  0x20000000
+ #define ATTR_VOL_ATTRIBUTES                     0x40000000
+ #define ATTR_VOL_INFO                           0x80000000
+ 
+-#define ATTR_VOL_VALIDMASK                      0xF0BFFFFF
++#define ATTR_VOL_VALIDMASK                      0xF0FFFFFF
+ 
+ /*
+  * The list of settable ATTR_VOL_* attributes include the following:

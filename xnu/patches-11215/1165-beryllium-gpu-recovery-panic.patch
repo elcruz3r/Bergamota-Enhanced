@@ -1,0 +1,25 @@
+1165: map the GPU PDC windows once
+
+gpu_gmu_rpmh_ucode() runs at every GPU wake and recovery and called ml_io_map() each time. That kernel address space is small and never given
+back, so the first recovery after a GPU hang ended in "kmem_alloc(65536, 0x100021): failed with 3". Shown on the phone with
+bergamotagpuidle=300: panic without this patch, 25 wakes with it. What hangs the GPU in the first place is not known.
+
+--- a/bsd/dev/bergamota_a630.c
++++ b/bsd/dev/bergamota_a630.c
+@@ -1188,7 +1188,15 @@
+ 	uint32_t mx = 0x30010, cx = 0x30000, gfx = 0x30080, a;
+ 	uint16_t lv[16];
+ 	unsigned n;
+-	vm_offset_t cfg = ml_io_map(PDC_CFG_PA, PDC_SIZE), seq = ml_io_map(PDC_SEQ_PA, PDC_SIZE);
++	/* mapped once: this runs at every wake and recovery, and ml_io_map() never gives its kernel VA back */
++	static vm_offset_t cfg, seq;
++
++	if (cfg == 0) {
++		cfg = ml_io_map(PDC_CFG_PA, PDC_SIZE);
++	}
++	if (seq == 0) {
++		seq = ml_io_map(PDC_SEQ_PA, PDC_SIZE);
++	}
+ 
+ 	if (cfg == 0 || seq == 0) {
+ 		printf("BERGAMOTA GPU: PDC map failed\n");

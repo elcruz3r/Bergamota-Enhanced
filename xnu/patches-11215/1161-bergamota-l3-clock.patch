@@ -1,0 +1,128 @@
+1161: L3 cache clock follows the CPU clusters
+
+Nobody set it, so it stayed where the firmware left it (940.8 MHz); now up to 1478.4 MHz. Boot-arg bergamotal3=0 or sysctl
+kern.bergamota_l3=0 turns it off. A gain for video was not shown.
+
+--- a/bsd/dev/bergamota_cpufreq.c
++++ b/bsd/dev/bergamota_cpufreq.c
+@@ -165,6 +165,12 @@
+ 	{ "A75", "4-7", 0x17d45800u, 4, 4, 100 },
+ };
+ 
++/* v30: the L3 shared by both clusters, the third domain of the same OSM block (osm_l3_base in the phone's Android device tree). */
++#define L3_MAX_KHZ              1478400u        /* above this Android also votes the MX rail to turbo (qcom,mx-turbo-freq) */
++static struct cf_domain cf_l3 = { "L3", "0-7", 0x17d41000u, 0, 0, 100 };
++static uint32_t cf_l3_boot;                     /* perf state the firmware left */
++static int cf_l3_on = 1;                        /* bergamotal3, kern.bergamota_l3 */
++
+ static bool cf_started;
+ static int cf_mode = MODE_OFF;
+ static unsigned cf_ncpus;
+@@ -349,6 +355,58 @@
+ 	d->state = CF_APPLIED;
+ }
+ 
++static void
++cf_l3_setup(void)
++{
++	struct cf_domain *d = &cf_l3;
++
++	d->state = CF_SKIPPED;
++	d->base = ml_io_map(d->pa, CPUFREQ_WINDOW);
++	if (d->base == 0 || !cf_read_lut(2, d) || !(cf_rd(d, CPUFREQ_ENABLE) & 1u)) {
++		printf("BERGAMOTA CPUFREQ: L3: not usable, left alone\n");
++		return;
++	}
++	cf_l3_boot = cf_rd(d, CPUFREQ_PERF_STATE);
++	if (cf_l3_boot >= d->n) {
++		printf("BERGAMOTA CPUFREQ: L3: perf state %u outside the LUT, left alone\n", cf_l3_boot);
++		return;
++	}
++	while (d->cap + 1 < d->n && d->khz[d->cap + 1] <= L3_MAX_KHZ) {
++		d->cap++;
++	}
++	d->req = cf_l3_boot;
++	d->state = CF_APPLIED;
++	printf("BERGAMOTA CPUFREQ: L3: firmware left it at state %u (%u kHz), ceiling %u kHz, following the clusters: %s\n",
++	    cf_l3_boot, d->khz[cf_l3_boot], d->khz[d->cap], cf_l3_on ? "on" : "off");
++}
++
++/* As fast as the A55s, 3/5 of the A75s, up to the ceiling. Called by the governor thread only. */
++static void
++cf_l3_step(void)
++{
++	struct cf_domain *d = &cf_l3;
++	uint32_t want = 0, i = 0;
++
++	if (d->state != CF_APPLIED) {
++		return;
++	}
++	if (cf_l3_on) {
++		for (unsigned k = 0; k < 2; k++) {
++			if (cf_dom[k].state == CF_APPLIED) {
++				want = MAX(want, cf_state_khz(&cf_dom[k], cf_rd(&cf_dom[k], CPUFREQ_PERF_STATE)) / 5 * (k ? 3 : 5));
++			}
++		}
++		while (i < d->cap && d->khz[i] < want) {
++			i++;
++		}
++	} else {
++		i = cf_l3_boot;
++	}
++	if (i != d->req) {
++		cf_request(d, i);
++	}
++}
++
+ /* Busiest CPU of the cluster, % busy since the last call. */
+ static uint32_t
+ cf_cluster_load(struct cf_domain *d, uint64_t wall)
+@@ -590,6 +648,7 @@
+ 	if (cf_dom[0].state != CF_APPLIED && cf_dom[1].state != CF_APPLIED) {
+ 		goto out;
+ 	}
++	cf_l3_setup();
+ 
+ 	/* Accounting loop (also in fixed mode, slower): time-in-state, load, governor. */
+ 	unsigned period = cf_mode == MODE_GOV ? GOV_PERIOD_MS : FIXED_PERIOD_MS;
+@@ -614,6 +673,7 @@
+ 			}
+ 			cf_gov_step(i, d, wall);
+ 		}
++		cf_l3_step();
+ 		uint64_t since_log_ns;
+ 		absolutetime_to_nanoseconds(now - last_log, &since_log_ns);
+ 		if (cf_log_secs && since_log_ns >= (uint64_t)cf_log_secs * NSEC_PER_SEC) {
+@@ -669,6 +729,7 @@
+ 	}
+ 	(void)PE_parse_boot_argn("bergamotacpufreq", arg, sizeof(arg));
+ 	(void)PE_parse_boot_argn("bergamotaamp", &cf_amp, sizeof(cf_amp));
++	(void)PE_parse_boot_argn("bergamotal3", &cf_l3_on, sizeof(cf_l3_on));
+ 	(void)PE_parse_boot_argn("bergamotaamp_prio", &cf_amp_pri, sizeof(cf_amp_pri));
+ 	if (!strcmp(arg, "off") || !strcmp(arg, "0")) {
+ 		cf_mode = MODE_OFF;
+@@ -762,6 +823,24 @@
+     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cf_sysctl, "A",
+     "Poco F1 cpufreq governor state per cluster (see bsd/dev/bergamota_cpufreq.c)");
+ 
++static int
++cf_l3_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = cf_l3.state == CF_APPLIED ? (int)cf_state_khz(&cf_l3, cf_rd(&cf_l3, CPUFREQ_PERF_STATE)) : 0;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (v != 0 && v != 1) {
++		return EINVAL;
++	}
++	cf_l3_on = v;           /* the governor thread applies it at its next step */
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_l3, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, cf_l3_sysctl, "I",
++    "read: L3 clock in kHz; write 1: follow the CPU clusters, 0: the firmware's state");
++
+ /*
+  * 1031: kern.bergamota_input_boost (write-only, root): any write is one touch report for the input boost, as the touch driver's
+  * bergamota_input_boost() calls are. Touches injected into the HID event system (bergamotawake) never reach the touch driver, so

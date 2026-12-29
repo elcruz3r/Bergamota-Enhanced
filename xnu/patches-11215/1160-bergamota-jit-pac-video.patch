@@ -1,0 +1,147 @@
+1160: rewrite pointer-authentication instructions in JIT code once, and the display pipe alignment as a dictionary
+
+Safari's JIT code trapped on every PAC instruction; each site is now rewritten to its plain form at the first trap. DisplayPipePlaneBaseAlignment
+was a number, but VideoToolbox reads a dictionary: mediaplaybackd died at every video.
+
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -889,7 +889,16 @@
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/* iOS 18's VideoToolbox calls CFDictionaryGetValue on this: a plain number killed mediaplaybackd at every video */
++	if (OSDictionary *align = OSDictionary::withCapacity(1)) {
++		OSNumber *linear = OSNumber::withNumber(64ULL, 32);
++		if (linear != NULL) {
++			align->setObject("PlaneBaseAlignmentLinear", linear);
++			setProperty("DisplayPipePlaneBaseAlignment", align);
++			linear->release();
++		}
++		align->release();
++	}
+ 	/*
+ 	 * 1029: CoreAnimation's IOMFBDisplay::begin_update reads Brightness_Scale (an int, 16.16 fixed point, 1.0 when absent)
+ 	 * through IOMobileFramebufferCopyProperty at every frame; absent, kern_CopyProperty syslogged "key : Brightness_Scale
+--- a/osfmk/arm64/bergamota_pacemu.h
++++ b/osfmk/arm64/bergamota_pacemu.h
+@@ -151,6 +151,34 @@
+ 	return false;
+ }
+ 
++/*
++ * The plain ARMv8.0 instruction with the effect of *in, one word for one word as pacstrip writes it;
++ * 0 for the classes that are only emulated (LDRA*, PACGA).
++ */
++static inline uint32_t
++bergamota_pac_plain(const struct bergamota_pac_insn *in)
++{
++	switch (in->op) {
++	case BERGAMOTA_PAC_RET:
++		return 0xD65F03C0u;
++	case BERGAMOTA_PAC_BR:
++		return 0xD61F0000u | (uint32_t)in->rn << 5;
++	case BERGAMOTA_PAC_BLR:
++		return 0xD63F0000u | (uint32_t)in->rn << 5;
++	case BERGAMOTA_PAC_NOP:
++		return 0xD503201Fu;
++	default:
++		return 0;
++	}
++}
++
++/* true for every word bergamota_pac_plain() can return: never undefined, so a trap on one is a lost patching race */
++static inline bool
++bergamota_pac_is_plain(uint32_t w)
++{
++	return w == 0xD65F03C0u || w == 0xD503201Fu || (w & 0xFFDFFC1Fu) == 0xD61F0000u;
++}
++
+ /* The one PACGA of the system: the same function as pacstrip's rewrite. */
+ static inline uint64_t
+ bergamota_pacga(uint64_t xn, uint64_t xm, unsigned rm)
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -64,7 +64,9 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_fault.h>
+ #include <vm/vm_kern.h>
+-#include <vm/vm_map_xnu.h>
++#include <vm/vm_map_internal.h>
++#include <vm/vm_page_internal.h>
++#include <vm/vm_object_internal.h>
+ 
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+@@ -1155,6 +1157,48 @@
+ 	__builtin_unreachable();
+ }
+ 
++/*
++ * JavaScriptCore generates arm64e code, so nearly every JavaScript call and return ran into the emulation
++ * below (16 million traps for a small benchmark, ~800 ns per call). The word is replaced in the physical
++ * page, under the object lock and only if it is still the one that trapped. JIT mappings only: a signed page
++ * must keep its hash.
++ */
++static void
++bergamota_pac_patch_jit(user_addr_t pc, uint32_t old, uint32_t plain)
++{
++	static uint64_t patched;        /* statistics: racy on purpose, no atomics */
++	vm_map_t map = current_map();
++	vm_map_entry_t entry;
++	bool done = false;
++
++	vm_map_lock_read(map);
++	if (vm_map_lookup_entry(map, pc, &entry) && !entry->is_sub_map && entry->used_for_jit &&
++	    VME_OBJECT(entry) != VM_OBJECT_NULL) {
++		vm_object_t object = VME_OBJECT(entry);
++		vm_object_offset_t offset = pc - entry->vme_start + VME_OFFSET(entry);
++
++		vm_object_lock(object);
++		vm_page_t m = vm_page_lookup(object, vm_object_trunc_page(offset));
++		if (m != VM_PAGE_NULL && !m->vmp_busy && !m->vmp_absent && !m->vmp_unusual && !m->vmp_fictitious) {
++			uint32_t *word = (uint32_t *)(phystokv(ptoa(VM_PAGE_GET_PHYS_PAGE(m))) + (offset & PAGE_MASK));
++			if (os_atomic_cmpxchg(word, old, plain, relaxed)) {
++				SET_PAGE_DIRTY(m, FALSE);
++				InvalidatePoU_IcacheRegion((vm_offset_t)word, sizeof(*word));
++				done = true;
++			}
++		}
++		vm_object_unlock(object);
++	}
++	vm_map_unlock_read(map);
++
++	if (done) {
++		const uint64_t n = ++patched;
++		if ((n & (n - 1)) == 0) {
++			printf("BERGAMOTA: %llu JIT PAC instructions rewritten (0x%08x -> 0x%08x)\n", (unsigned long long)n, old, plain);
++		}
++	}
++}
++
+ static bool
+ bergamota_emulate_pac(arm_saved_state_t *state, uint32_t instr)
+ {
+@@ -1203,6 +1247,11 @@
+ 	}
+ 	set_saved_state_pc(state, (register_t)cpu.pc);
+ 
++	const uint32_t plain = bergamota_pac_plain(&in);
++	if (plain != 0) {
++		bergamota_pac_patch_jit((user_addr_t)pc, instr, plain);
++	}
++
+ 	/*
+ 	 * Profile: the first four of each class, then every power of two from 1024 on, with the
+ 	 * process that got there. Each trap costs ~1 us; whatever shows up here should be stripped.
+@@ -1312,6 +1361,10 @@
+ 	    bergamota_emulate_pac(state, instr)) {
+ 		return;
+ 	}
++	/* another CPU rewrote the word between this thread's trap and the copyin above: run it again */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && bergamota_arm64e_enabled() && bergamota_pac_is_plain(instr)) {
++		return;
++	}
+ 
+ 	/*
+ 	 * Check for GDB breakpoint via illegal opcode.

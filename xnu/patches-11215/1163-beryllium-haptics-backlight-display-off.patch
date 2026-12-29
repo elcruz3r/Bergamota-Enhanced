@@ -1,0 +1,455 @@
+1163: vibration motor, brightness, sensor plumbing, and a display that is really off
+
+PMI8998 haptics (bergamotahaptic=1, kern.bergamota_haptic, limited to 2812 mV as in the Android device tree), WLED brightness (bergamotabl=1,
+kern.bergamota_bl), and the display goes black with its backlight module off at sleep, shutdown and restart. All behind boot-args.
+The brightness slider needs tools/bergamotanet/bergamota-bridge.c in backboardd.
+
+--- a/bsd/dev/bergamota_spmi.c
++++ b/bsd/dev/bergamota_spmi.c
+@@ -15,6 +15,13 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <machine/machine_routines.h>
++#include <sys/sysctl.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/errno.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include "bergamota_spmi.h"
+ #include "bergamota_board.h"
+@@ -33,7 +40,7 @@
+ static bool sp_attempted, sp_ready;
+ static volatile uint32_t sp_init_lock;
+ /* Write channels mapped on demand (one 4 KiB page of the APID's 64 KiB window). */
+-#define SP_WCH_MAX 6
++#define SP_WCH_MAX 10
+ static struct { uint16_t apid; vm_offset_t va; } sp_wch[SP_WCH_MAX];
+ static unsigned sp_nwch;
+ /* A timed-out command may complete late: never reuse that lane this boot. */
+@@ -156,8 +163,8 @@
+ 		/* SID 2: SMB2 charger CHGR 0x10 / USBIN 0x13 / MISC 0x16, FG 0x40 / 0x41, RRADC 0x45 (USBIN I and V) */
+ 		allowed = (sid == 2 && (peripheral == 0x10 || peripheral == 0x13 ||
+ 		    peripheral == 0x16 || peripheral == 0x40 || peripheral == 0x41 ||
+-		    peripheral == 0x45)) ||
+-		    (sid == 3 && (peripheral == 0xd8 || peripheral == 0xd9)) ||
++		    peripheral == 0x45 || peripheral == 0x09)) ||     /* 0x09: PMI8998 MISC, the haptic clock trim */
++		    (sid == 3 && (peripheral == 0xd8 || peripheral == 0xd9 || peripheral == 0xc0)) ||     /* 0xc0: haptics */
+ 		    (sid == 0 && (peripheral == 0x08 || peripheral == 0x60 || peripheral == 0x61));  /* 0x60/0x61: PM8998 RTC, alarm (bergamota_rtc_*) */
+ 	} else {
+ 		allowed = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 ||
+@@ -224,6 +231,31 @@
+ 	sp_charger_writes = true;
+ }
+ 
++/*
++ * PMI8998 haptics (SID 3, 0xc000), only once kern.bergamota_haptic unlocked it (bergamotahaptic=1). The ceilings are here, below
++ * the driver: drive voltage at most the device tree's qcom,vmax-mv, and none of the overdrive bits (VMAX_CFG and samples, bit 6).
++ */
++#define HAP_MV_STEP     116u
++#define HAP_MV_MAX      2812u           /* qcom,vmax-mv = <0xafc> */
++static bool sp_haptic_writes;
++
++static bool
++sp_haptic_ok(unsigned addr, uint8_t v)
++{
++	unsigned r = addr - 0xc000u;
++	if (!sp_haptic_writes) {
++		return false;
++	}
++	if (r == 0x51u) {
++		return !(v & 0x40u) && ((v >> 1) & 0x1fu) * HAP_MV_STEP <= HAP_MV_MAX;
++	}
++	if (r >= 0x60u && r <= 0x67u) {
++		return !(v & 0x40u);
++	}
++	return r == 0x46u || r == 0x48u || (r >= 0x4cu && r <= 0x4fu) || (r >= 0x52u && r <= 0x55u) || r == 0x5cu || r == 0x5eu ||
++	       r == 0x70u || r == 0xd0u || r == 0xe3u;
++}
++
+ static bool
+ sp_write_allowed(unsigned sid, unsigned addr, unsigned len)
+ {
+@@ -254,7 +286,11 @@
+ 	if (sid != 3) {
+ 		return false;
+ 	}
++	if ((addr >> 8) == 0xc0u) {
++		return sp_haptic_writes && len == 1;    /* value checked by sp_haptic_ok() */
++	}
+ 	switch (addr) {
++	case 0xd846u:           /* v44: WLED module enable (AppleCLCD::blSet) */
+ 	case 0xd947u:
+ 	case 0xd958u:
+ 	case 0xd968u:
+@@ -300,7 +336,8 @@
+ {
+ 	static bool told_owner;
+ 
+-	if (!sp_ready || !data || addr > 0xffffu || !sp_write_allowed(sid, addr, len)) {
++	if (!sp_ready || !data || addr > 0xffffu || !sp_write_allowed(sid, addr, len) ||
++	    (sid == 3 && (addr >> 8) == 0xc0u && !sp_haptic_ok(addr, data[0]))) {
+ 		return -1;
+ 	}
+ 	bool got = sp_take();
+@@ -482,4 +519,235 @@
+ 	    sr_read32(SR_ALARM_DATA, &back) == 0 && back == want;
+ 	printf("BERGAMOTA RTC: offset %u -> %u (raw %u, time %llu)%s\n", off, want, raw, unix_secs, ok ? "" : " FAILED");
+ }
++
++/* HAPTIC BEGIN (work/sensor/uji-haptic.c runs this block on the host) */
++/*
++ * The vibration motor: an LRA on the PMI8998 haptics block, driven from its 8-sample buffer. Time limits: the write sleeps for the
++ * pulse and then stops the motor; if that never happened, the block stops by itself after its repeat count (under 1.1 s at worst).
++ * qcom,play-rate-us 6667 is Android's rate for effect 0 and for long vibrations, qcom,wave-play-rate-us 4878 its short-effect rate.
++ */
++#define HAP(r)          (0xc000u + (r))
++#define HAP_MS_MAX      500
++static int hap_mv = 2784;       /* kern.bergamota_haptic_mv, clamped to 116..2812 */
++static int hap_us = 4878;       /* kern.bergamota_haptic_us: 6667 or 4878; the user felt 4878 as clearly stronger (29-12) */
++static bool hap_broken;
++static uint32_t hap_busy;
++static int hap_pulses;
++
++/*
++ * A read here sometimes "succeeds" with 0 (phone, 29-12: type 0 instead of 0x15, once in 7 pulses, cause unknown). A false 0 would spoil a
++ * read-modify-write or pass for "motor off", so a value counts only when two reads in a row agree.
++ */
++static int
++hap_get(unsigned r, uint8_t *v)
++{
++	uint8_t a, b;
++	for (int i = 0; i < 5; i++) {
++		if (bergamota_spmi_read(3, HAP(r), &a) == 0) {
++			delay(20);
++			if (bergamota_spmi_read(3, HAP(r), &b) == 0 && a == b) {
++				*v = a;
++				return 0;
++			}
++		}
++		IOSleep(1);
++	}
++	return -1;
++}
++
++static bool
++hap_put(unsigned r, uint8_t v)
++{
++	return bergamota_spmi_write(3, HAP(r), &v, 1) == 0;
++}
++
++/* Read-modify-write, read back. TEST2 (0xe3) is behind the block's unlock register. */
++static bool
++hap_set(unsigned r, uint8_t mask, uint8_t v)
++{
++	uint8_t old, now;
++	if (hap_get((r), &old) != 0) {
++		return false;
++	}
++	v = (uint8_t)((old & ~mask) | (v & mask));
++	if (v == old) {
++		return true;
++	}
++	return (r < 0xd0u || hap_put(0xd0u, 0xa5)) && hap_put(r, v) && hap_get((r), &now) == 0 && now == v;
++}
++
++static bool
++hap_stop(void)
++{
++	for (int i = 0; i < 5; i++) {
++		uint8_t en = 0x80;
++		bool ok = hap_put(0x70u, 0);
++		ok = hap_put(0x46u, 0) && ok;
++		if (ok && hap_get((0x46u), &en) == 0 && !(en & 0x80u)) {
++			return true;
++		}
++		IOSleep(2);
++	}
++	return false;
++}
++
++/* STATUS_1 bit 3: short circuit. */
++static bool
++hap_healthy(void)
++{
++	uint8_t st = 0xff;
++	return hap_get((0x0au), &st) == 0 && !(st & 8u);
++}
++
++static bool
++hap_config(unsigned ms, unsigned mv, unsigned us)
++{
++	uint8_t trim = 0;
++	unsigned rate = us / 5, rep = 0;
++
++	/* RC clock error: bits 0-3 in 0.7 % steps, bit 7 the sign */
++	if (bergamota_spmi_read(2, 0x09f3u, &trim) != 0) {
++		return false;
++	}
++	rate = rate * ((trim & 0x80u) ? 1000 - (trim & 15u) * 7 : 1000 + (trim & 15u) * 7) / 1000;
++	while ((8u * us / 1000u) << rep < ms) {
++		rep++;                  /* whole buffer 2^rep times: at least ms, then the block stops by itself */
++	}
++	if (!hap_set(0x46u, 0x80, 0) || !hap_set(0xe3u, 0x80, 0) ||             /* off; auto resonance off */
++	    !hap_set(0x4cu, 0x01, 0) || !hap_set(0x4du, 0x01, 0) ||             /* LRA, sine */
++	    !hap_set(0x4eu, 0x30, 0x10) || !hap_set(0x4fu, 0x7f, 0x24) ||       /* from the buffer; high-Z opt1, period 4 */
++	    !hap_set(0x51u, 0x7e, (uint8_t)((mv / HAP_MV_STEP) << 1)) ||
++	    !hap_set(0x52u, 0x01, 1) || !hap_set(0x53u, 0x07, 1) ||             /* 800 mA, short debounce 8 cycles */
++	    !hap_set(0x54u, 0xff, (uint8_t)rate) || !hap_set(0x55u, 0x0f, (uint8_t)(rate >> 8)) ||
++	    !hap_set(0x48u, 0x01, 1) || !hap_set(0x5cu, 0xff, 0xff) ||          /* brake at the end */
++	    !hap_set(0x5eu, 0x73, (uint8_t)(rep << 4))) {
++		return false;
++	}
++	for (unsigned i = 0; i < 8; i++) {
++		if (!hap_set(0x60u + i, 0xff, 0x3e)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* Thread context, sleeps for the pulse. 0 or an errno. The motor is off again on every way out. */
++static int
++hap_pulse(int ms)
++{
++	uint8_t id[2] = { 0, 0 };
++	unsigned mv = hap_mv < (int)HAP_MV_STEP ? HAP_MV_STEP : hap_mv > (int)HAP_MV_MAX ? HAP_MV_MAX : (unsigned)hap_mv;
++	unsigned us = hap_us == 4878 ? 4878 : 6667;
++	uint64_t end = 0;
++	const char *why = NULL;
++
++	if (ms < 0 || ms > HAP_MS_MAX) {
++		return EINVAL;
++	}
++	if (hap_broken && ms != 0) {
++		return EIO;
++	}
++	bool there = false;
++	for (int i = 0; i < 5 && !there; i++) {         /* nothing is written before the block has named itself */
++		if (i != 0) {
++			IOSleep(2);
++		}
++		there = bergamota_spmi_init() == 0 && hap_get(4, &id[0]) == 0 && hap_get(5, &id[1]) == 0 && id[0] == 0x15 && id[1] == 0x09;
++	}
++	if (!there) {
++		printf("BERGAMOTA HAPTIC: no PMI8998 haptics at SID 3 0xc000 (type %#x subtype %#x): nothing written\n", id[0], id[1]);
++		return ENXIO;
++	}
++	sp_haptic_writes = true;
++	if (ms != 0) {
++		if (!hap_healthy()) {
++			why = "status before the pulse";
++		} else if (!hap_config((unsigned)ms, mv, us)) {
++			why = "configuration";
++		} else if (!hap_put(0x46u, 0x80) || !hap_put(0x70u, 0x80)) {
++			why = "start";
++		}
++		clock_interval_to_deadline((uint32_t)ms, NSEC_PER_MSEC, &end);
++		while (why == NULL && mach_absolute_time() < end) {
++			IOSleep(ms < 4 ? 1 : 4);
++			if (!hap_healthy()) {
++				why = "short circuit or unreadable status";
++			}
++		}
++	}
++	if (!hap_stop()) {
++		why = "STOP NOT CONFIRMED";
++	}
++	sp_haptic_writes = false;
++	if (why != NULL) {
++		hap_broken = true;
++		printf("BERGAMOTA HAPTIC: failed (%s), stays off until the next boot\n", why);
++		return EIO;
++	}
++	if (ms != 0) {
++		hap_pulses++;
++		printf("BERGAMOTA HAPTIC: pulse %d ms, %u mV, %u us done, motor off\n", ms, mv / HAP_MV_STEP * HAP_MV_STEP, us);
++	}
++	return 0;
++}
++/* HAPTIC END */
++
++static bool
++sp_boot_arg(const char *name)
++{
++	uint32_t v = 0;
++	return PE_parse_boot_argn(name, &v, sizeof(v)) && v == 1 && bergamota_board_beryllium();
++}
++
++static int
++hap_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = hap_broken ? -1 : hap_pulses;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (!sp_boot_arg("bergamotahaptic")) {
++		return ENODEV;
++	}
++	if (__atomic_exchange_n(&hap_busy, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	err = hap_pulse(v);
++	if (err == 0) {
++		IOSleep((unsigned)v);   /* at most half the time on: the motor and its driver cool */
++	}
++	__atomic_store_n(&hap_busy, 0, __ATOMIC_RELEASE);
++	return err;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_haptic, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, hap_sysctl, "I",
++    "write 1..500: vibrate that many ms (bergamotahaptic=1), 0: stop; read: pulses so far, -1 = failed");
++SYSCTL_INT(_kern, OID_AUTO, bergamota_haptic_mv, CTLFLAG_RW | CTLFLAG_LOCKED, &hap_mv, 0, "motor voltage, used within 116..2812 mV");
++SYSCTL_INT(_kern, OID_AUTO, bergamota_haptic_us, CTLFLAG_RW | CTLFLAG_LOCKED, &hap_us, 0, "drive period: 6667 or 4878 us");
++
++/* The brightness slider for backboardd (it runs as mobile): BergamotaFramebuffer.cpp writes the WLED on its vsync timer. */
++extern int bergamota_fb_bl(int permille);
++
++static int
++bl_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	if (!sp_boot_arg("bergamotabl")) {
++		return ENODEV;
++	}
++	int v = bergamota_fb_bl(-1);
++	int err = v < 0 ? ENXIO : sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	char name[32] = "";
++	proc_selfname(name, sizeof(name));
++	if (!kauth_cred_issuser(kauth_cred_get()) && strncmp(name, "backboardd", sizeof(name)) != 0) {
++		return EPERM;
++	}
++	return v < 0 || v > 1000 ? EINVAL : bergamota_fb_bl(v) < 0 ? ENXIO : 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_bl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, bl_sysctl, "I",
++    "read: WLED level 0..4095; write 0..1000: the brightness slider (bergamotabl=1)");
+ #endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -39,6 +39,7 @@
+  */
+ #include "BergamotaSurface.h"
+ 
++extern "C" int get_system_inshutdown(void);         /* bsd/kern/kern_shutdown.c */
+ extern "C" int bergamota_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void bergamota_bootlog_stop(void);     /* osfmk/console/video_console.c: the -v boot log stops at the first frame */
+ extern "C" void (*bergamota_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
+@@ -1017,7 +1018,17 @@
+ 		0, 0,
+ 	};
+ 
++	static bool down;       /* one way: iOS cannot light the panel again */
+ 	IOLockLock(fb->fLock);
++	if (get_system_inshutdown()) {
++		if (!down) {
++			down = true;
++			fb->fBlackDone = false;
++			fb->fBlOffFailed = false;
++			IOLog("BERGAMOTA FB: system going down: black, last swap %u ms ago\n", (uint32_t)(bergamota_abs_us(now - fb->fPendAbs) / 1000));
++		}
++		fb->fPowerOff = true;
++	}
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+@@ -1039,7 +1050,7 @@
+ 		if (fb->fBlOK && fb->fBlPos != 0 && !fb->fBlOffFailed && !fb->blSet(false)) {
+ 			fb->fBlOffFailed = true;
+ 		}
+-		if ((!fb->fBlOK || fb->fBlOffFailed) && !fb->fBlackDone) {
++		if (!fb->fBlackDone) {         /* v44: always: with the level at 0 and the module on, the last frame stayed faintly visible */
+ 			fb->fBlackDone = true;
+ 			fb->blackout();
+ 		}
+@@ -1089,9 +1100,8 @@
+ 		}
+ 		fb->fBlRaw[0] = (uint16_t)lvl;
+ 		fb->fBlRaw[1] = (uint16_t)lvl;
+-		if (fb->blSet(true)) {
+-			fb->fBlReqApplied = req;
+-		}
++		(void)fb->blSet(true);
++		fb->fBlReqApplied = req;
+ 	}
+ 	bergamota_hold_release(taken);      /* copied: CA may render into them again */
+ 	fb->statsTick(now);
+@@ -2755,12 +2765,13 @@
+  * WLED4_SINK_REG_BRIGHT(n) = +0x57 + 0x10 * n (16 bit little endian, max
+  * 0xfff), WLED3_SINK_REG_SYNC +0x47 (clear, then set the string mask to
+  * latch a new brightness). Poco F1 has two strings (qcom,num-strings = 2).
+- * The control module (0xd846 MOD_EN bit 7) is never written: the fade only
++ * The control module (0xd846 MOD_EN bit 7) is written by blSet only (v44). The fade only
+  * moves the brightness and leaves the driver stage as ABL set it up.
+  */
+ #define BERGAMOTA_WLED_SID          3
+ #define BERGAMOTA_WLED_SINK         0xd900u
+ #define BERGAMOTA_WLED_MOD_EN       0xd846u
++static uint8_t bergamota_wled_mod;          /* MOD_EN as the boot loader left it; 0 = not switched by us */
+ #define BERGAMOTA_WLED_SYNC         (BERGAMOTA_WLED_SINK + 0x47u)
+ #define BERGAMOTA_WLED_BRIGHT(n)    (BERGAMOTA_WLED_SINK + 0x57u + 0x10u * (n))
+ #define BERGAMOTA_WLED_STRINGS      2
+@@ -2802,6 +2813,12 @@
+ 		IOLog("BERGAMOTA FB: backlight fade: WLED is off or at 0 right now; pixel fallback\n");
+ 		return;
+ 	}
++	uint8_t again = 0;
++	if (bergamota_spmi_read(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_MOD_EN, &again) == 0 && again == mod &&
++	    bergamota_spmi_prepare_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_MOD_EN) == 0) {
++		bergamota_wled_mod = mod;
++	}
++	IOLog("BERGAMOTA FB: display off %s\n", bergamota_wled_mod ? "switches the WLED module off" : "leaves the WLED module on (not writable)");
+ 	fBlRaw[0] = raw[0];
+ 	fBlRaw[1] = raw[1];
+ 	fBlPos = BERGAMOTA_FB_BL_STEPS;
+@@ -2866,6 +2883,25 @@
+ }
+ 
+ /*
++ * kern.bergamota_bl (bergamota_spmi.c). -1: the WLED level in force, or -1 without one. 0..1000: the slider, squared so equal steps look
++ * equal, onto 40..4095: never off (that is RequestPowerChange's), never above the panel's qcom,mdss-dsi-bl-max-level (0xfff).
++ */
++extern "C" int
++bergamota_fb_bl(int permille)
++{
++	AppleCLCD *fb = __atomic_load_n(&bergamota_fb_shot_fb, __ATOMIC_ACQUIRE);
++	if (fb == NULL || !fb->fBlOK) {
++		return -1;
++	}
++	if (permille < 0) {
++		return fb->fBlRaw[0] & 0xfff;
++	}
++	uint32_t p = permille > 1000 ? 1000 : (uint32_t)permille;
++	fb->blRequest(40u + 4055u * p / 1000u * p / 1000u);
++	return 0;
++}
++
++/*
+  * 0242: the WLED straight to off (0) or to the brightness it had (fBlRaw), on the vsync timer (the only caller, so no
+  * lock). Each write is read back; a mismatch or a failed SPMI access is retried up to 3 times (single reads have come
+  * back 0xffff or 0x0100 while the write had landed). Nothing here turns the backlight path off for good.
+@@ -2896,10 +2932,17 @@
+ 			uint16_t got = 0xffff;
+ 			ok = bergamota_wled_read16(n, &got) == 0 && got == want[n];
+ 		}
++		if (ok && bergamota_wled_mod != 0 && (fBlPos != 0) != on) {     /* level first, then the module, both ways (Linux order) */
++			uint8_t m = on ? bergamota_wled_mod : (uint8_t)(bergamota_wled_mod & 0x7fu), got = (uint8_t)~m;
++			ok = bergamota_spmi_write(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_MOD_EN, &m, 1) == 0 &&
++			    bergamota_spmi_read(BERGAMOTA_WLED_SID, BERGAMOTA_WLED_MOD_EN, &got) == 0 && got == m;
++		}
+ 		if (ok) {
++			if (attempt || (fBlPos != 0) != on) {
++				IOLog("BERGAMOTA FB: backlight %s (0x%04x/0x%04x)%s\n", on ? "on" : "off", want[0], want[1],
++				    attempt ? " after a retry" : "");
++			}
+ 			fBlPos = on ? BERGAMOTA_FB_BL_STEPS : 0;
+-			IOLog("BERGAMOTA FB: backlight %s (0x%04x/0x%04x)%s\n", on ? "on" : "off", want[0], want[1],
+-			    attempt ? " after a retry" : "");
+ 			return true;
+ 		}
+ 		IODelay(200);

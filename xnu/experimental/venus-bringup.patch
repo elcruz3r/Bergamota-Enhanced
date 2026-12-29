@@ -1,0 +1,1058 @@
+Venus (SDM845 hardware video codec) bring-up, stages 1 to 3: power, signed firmware, first answer. It decodes nothing yet.
+
+NOT part of the build: the normal build only takes xnu/patches-11215. Applies after 1165. Off unless bergamotavenus=1..3; run from RAM only.
+Firmware is read from the phone's own partitions and is not included. Stages 1, 2 and 3 each passed once on one Poco F1.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -125,6 +125,7 @@
+ bsd/dev/bergamota_wlan_frames.c		standard
+ bsd/dev/bergamota_sensors.c		standard
+ bsd/dev/bergamota_ext4.c		standard
++bsd/dev/bergamota_venus.c		standard
+ bsd/dev/beryllium_bt_hci.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+--- a/bsd/dev/bergamota_rpmh.c
++++ b/bsd/dev/bergamota_rpmh.c
+@@ -19,6 +19,7 @@
+ int bergamota_rpmh_lookup_arc(const char *res, uint32_t *address, unsigned *levels);
+ void bergamota_rpmh_dump(void);
+ int bergamota_rpmh_ddr_max(void);
++int bergamota_rpmh_mmnoc_sf_max(void);
+ int bergamota_rpmh_rfclk_enable(const char *res);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+@@ -677,8 +678,8 @@
+  * this kernel (the GMU's a630 bandwidth table is the zero vote). Never votes down: an
+  * apps-DRV vote replaces ABL's.
+  */
+-int
+-bergamota_rpmh_ddr_max(void)
++static int
++rh_bcm_max(const char *const res[2])
+ {
+ 	if (!bergamota_board_beryllium()) {
+ 		return EINVAL;
+@@ -686,7 +687,6 @@
+ 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+ 		return EBUSY;
+ 	}
+-	static const char *const res[2] = { "MC0", "SH0" };
+ 	uint32_t addrs[2], vals[2];
+ 	int error = rh_poisoned ? EIO : rh_map();
+ 	for (unsigned i = 0; !error && i < 2; ++i) {
+@@ -694,18 +694,37 @@
+ 		vals[i] = (1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu;
+ 	}
+ 	if (!error) {
+-		printf("BERGAMOTA RPMH: DDR max vote MC0 %#x SH0 %#x\n", addrs[0], addrs[1]);
++		printf("BERGAMOTA RPMH: max vote %s %#x %s %#x\n", res[0], addrs[0], res[1], addrs[1]);
+ 		/* one command each, so rh_cmds' same-16-byte-window rule holds per request */
+ 		error = rh_cmds(&addrs[0], &vals[0], 1);
+ 		if (!error) {
+ 			error = rh_cmds(&addrs[1], &vals[1], 1);
+ 		}
+ 	}
+-	printf("BERGAMOTA RPMH: DDR max vote errno=%d\n", error);
++	printf("BERGAMOTA RPMH: %s/%s max vote errno=%d\n", res[0], res[1], error);
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
+ 
++int
++bergamota_rpmh_ddr_max(void)
++{
++	static const char *const res[2] = { "MC0", "SH0" };
++	return rh_bcm_max(res);
++}
++
++/*
++ * The NoC path of the video codec: MM2 (mnoc system-cache port) and MM3 (its masters: codec, camera, rotator), as in Linux
++ * interconnect/qcom/sdm845.c. Max, so whatever ABL voted is never lowered; the display uses MM0/MM1 and is not touched.
++ * shortcut: stays until the next restart, vote by bandwidth and back down once the codec is really used.
++ */
++int
++bergamota_rpmh_mmnoc_sf_max(void)
++{
++	static const char *const res[2] = { "MM2", "MM3" };
++	return rh_bcm_max(res);
++}
++
+ static int
+ rh_ddr_max_sysctl SYSCTL_HANDLER_ARGS
+ {
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -73,6 +73,9 @@
+ extern int bergamota_rpmh_lookup_arc(const char *res, uint32_t *address, unsigned *levels);
+ extern void bergamota_rpmh_dump(void);
+ void beryllium_wlan_init(void);
++extern void bergamota_venus_start(void);
++int bergamota_modem_file(const char *path, uint32_t off, void *dst, uint32_t len, uint32_t *size);
++bool bergamota_scm(uint64_t x[7]);
+ /* bsd/dev/beryllium_bt_hci.c: the kernel control the iOS userland talks to */
+ struct bt_hci_ops {
+ 	bool (*tx)(const uint8_t *pkt, unsigned len);
+@@ -13297,6 +13300,50 @@
+ 	}
+ }
+ 
++/* for bergamota_venus.c (one caller thread): len bytes at off of a file in the modem partition, *size = whole file. Read-only. */
++int
++bergamota_modem_file(const char *path, uint32_t off, void *dst, uint32_t len, uint32_t *size)
++{
++	static struct wl_fat fat;
++	static uint8_t *fatbuf, *dirbuf;
++	static bool mounted;
++	uint32_t cl = 0;
++	int err;
++
++	*size = 0;
++	if (!fatbuf) {
++		fatbuf = kalloc_data(FAT_BUF_MAX, Z_WAITOK | Z_ZERO);
++		dirbuf = kalloc_data(DIR_BUF_MAX, Z_WAITOK | Z_ZERO);
++	}
++	if (!fatbuf || !dirbuf) {
++		return ENOMEM;
++	}
++	if (!mounted && (err = fat_mount_buf(&fat, "modem", fatbuf, dirbuf)) != 0) {
++		return err;
++	}
++	mounted = true;
++	if ((err = fat_open(&fat, path, &cl, size)) != 0) {
++		return err;
++	}
++	if (off > *size || len > *size - off) {
++		return EINVAL;
++	}
++	return len ? fat_read_chain(&fat, cl, off, dst, len) : 0;
++}
++
++/* one TrustZone call, x0..x6 in and out; false when it never completed */
++bool
++bergamota_scm(uint64_t x[7])
++{
++	struct ms_scm in, out;
++	memcpy(in.a, x, sizeof(in.a));
++	lck_mtx_lock(&ms_scm_mtx);
++	bool done = ms_scm_call(&in, &out);
++	lck_mtx_unlock(&ms_scm_mtx);
++	memcpy(x, out.a, sizeof(out.a));
++	return done;
++}
++
+ void
+ beryllium_wlan_init(void)
+ {
+@@ -13308,6 +13355,7 @@
+ 	}
+ 	(void)PE_parse_boot_argn("bergamotawlan", &stage, sizeof(stage));
+ 	bergamota_slpi_start(stage);    /* bergamotaslpi=N, off by default */
++	bergamota_venus_start();        /* bergamotavenus=N, off by default */
+ 	if (stage == 0) {
+ 		return;                 /* off by default: no log line, no mapping */
+ 	}
+--- a/bsd/dev/bergamota_venus.c
++++ b/bsd/dev/bergamota_venus.c
+@@ -0,0 +1,678 @@
++/*
++ * BERGAMOTA Venus (SDM845 video codec, AR50), stage 1 of a hardware decoder: power, signed firmware, first HFI answer. No decoding.
++ * Boot-arg bergamotavenus=N, off by default:
++ *   1  clocks + GDSC on, read the version registers, off again
++ *   2  1 + venus.mdt/.bNN from the phone's own vendor or modem partition (read-only) into the carve-out, TrustZone PAS 9 starts it
++ *   3  2 + HFI queues, SYS_INIT and the firmware version, printed
++ * bergamotavenusdelay=S (default 120): seconds after boot, so that the Wi-Fi modem's TrustZone calls and CX vote are over.
++ * Every wait is bounded and every path ends in vn_stop(). Registers are read only while vn_clocked() says so.
++ *
++ * Numbers: this phone's Android device tree (qcom,vidc@aa00000, qcom,venus@aae0000, qcom,videocc@ab00000, video_region, GDSCs);
++ * clock, wrapper and HFI register facts from Linux videocc-sdm845.c, gcc-sdm845.c and drivers/media/platform/qcom/venus.
++ */
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <vm/pmap.h>
++#include <pexpert/pexpert.h>
++#include "bergamota_board.h"
++#include "bergamota_ext4.h"
++#include "bergamota_venus_hfi.h"
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
++extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++extern kern_return_t thread_terminate(thread_t);
++extern void bergamota_log_sync(void);
++extern int bergamota_ufs_read_part(const char *name, uint64_t off, void *dst, uint64_t len);
++extern int bergamota_smmu_map_sid(unsigned sid);
++extern int bergamota_smmu_probe_sid(unsigned sid, unsigned level);
++extern int bergamota_smmu_fault_status(uint32_t *fsr, uint64_t *far, uint32_t *fsynr0, uint32_t *gfsr);
++extern int bergamota_rpmh_mmnoc_sf_max(void);                                                           /* bergamota_rpmh.c */
++extern int bergamota_modem_file(const char *path, uint32_t off, void *dst, uint32_t len, uint32_t *size); /* beryllium_wlan.c */
++extern bool bergamota_scm(uint64_t x[7]);                                                               /* beryllium_wlan.c */
++void bergamota_venus_start(void);
++
++#define VN_PA                   0x0aa00000u
++#define VN_SIZE                 0x100000u
++#define VN_CPU_CS               0xd2000u
++#define VN_CTRL_INIT            (VN_CPU_CS + 0x48)
++#define VN_CTRL_STATUS          (VN_CPU_CS + 0x4c)      /* SCIACMDARG0: bits 7:1 error, 8 ready to power off, 30 idle */
++#define VN_QTBL_VALID           (VN_CPU_CS + 0x50)
++#define VN_QTBL_ADDR            (VN_CPU_CS + 0x54)
++#define VN_SFR_ADDR             (VN_CPU_CS + 0x5c)
++#define VN_UC_ADDR              (VN_CPU_CS + 0x64)
++#define VN_UC_SIZE              (VN_CPU_CS + 0x68)
++#define VN_A2H_CLEAR            (VN_CPU_CS + 0x1c)
++#define VN_SOFTINT              0xdf018u
++#define VN_WRAPPER              0xe0000u
++#define VN_HW_VERSION           (VN_WRAPPER + 0x00)
++#define VN_INTR_STATUS          (VN_WRAPPER + 0x0c)
++#define VN_INTR_MASK            (VN_WRAPPER + 0x10)
++#define VN_INTR_CLEAR           (VN_WRAPPER + 0x14)
++#define VN_AXI_HALT             (VN_WRAPPER + 0x2008)
++#define VN_AXI_HALT_STATUS      (VN_WRAPPER + 0x200c)
++#define VN_CPU_STATUS           (VN_WRAPPER + 0x2014)   /* bit 0: the ARM9 waits for an interrupt */
++#define VN_ST_IDLE              (1u << 30)
++#define VN_ST_PC_READY          (1u << 8)
++
++#define VCC_PA                  0x0ab00000u
++#define VCC_GDSC                0x814u                  /* venus_gdsc; its status is in the next word */
++#define VCC_CORE                0x850u
++#define VCC_AXI                 0x910u
++#define VCC_AHB                 0x9b0u
++#define VCC_RCG_CMD             0x7f0u
++#define VCC_RCG_CFG             0x7f4u
++#define GCC_VIDEO_PA            0x0010b000u
++#define GCC_VIDEO_AHB           0x04u
++#define GCC_VIDEO_AXI           0x1cu
++#define GCC_VIDEO_XO            0x28u
++#define TBU_GDSC_PA             0x0017d000u
++#define TBU_GDSC_SF             0x44u                   /* SMMU TBU of stream ids 0x1000-0x13ff (mnoc_sf_0_tbu) */
++#define CBCR_OFF                (1u << 31)
++#define GDSC_ON                 (1u << 31)
++
++#define VN_FW_PA                0x95c00000u             /* video_region; the node's NAME says 0x95800000, its reg is this */
++#define VN_FW_SIZE              0x00500000u
++#define VN_PAS_ID               9u
++/*
++ * HFI memory: ordinary RAM of the low bank that XNU does not manage (its RAM is 0x100000000 and up), in no reserved-memory node,
++ * between the framebuffer pool (ends 0xc0000000) and the Wi-Fi/sensor buffers (from 0xe0000000). The identity-mapped SMMU bank makes
++ * IOVA == PA, and the non-secure window of Venus is 0x70800000-0xe0000000.
++ */
++#define VN_HFI_PA               0xd0000000u
++#define VN_MDT_MAX              0x10000u
++#define VN_CHUNK                0x40000u
++
++static vm_offset_t vn, vcc, gcc_video, tbu_gdsc;
++static volatile uint32_t *vn_shm;
++static bool vn_axi_was_on, vn_pas_init, vn_started, vn_hfi_up;
++static uint32_t vn_mdt_len;
++static uint8_t *vn_mdt_buf;
++static struct vn_mdt vn_img;
++static struct e4_fs vn_fs;
++static bool vn_from_vendor;
++
++/* the driver's own lines, whole: iOS's live log stream drops some (phone, 29-12). One writer, the stage thread. */
++static char vn_record[8192];
++SYSCTL_STRING(_kern, OID_AUTO, bergamota_venus, CTLFLAG_RD | CTLFLAG_LOCKED, vn_record, 0, "log of the Venus stage (bergamotavenus=N)");
++
++static void vn_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void
++vn_say(const char *fmt, ...)
++{
++	char line[256];
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	strlcat(vn_record, line, sizeof(vn_record));
++	printf("BERGAMOTA VENUS: %s", line);
++}
++
++#define vn_log(...)             do { vn_say(__VA_ARGS__); bergamota_log_sync(); } while (0)
++
++static void
++vn_sleep(unsigned ms)
++{
++	static int chan;
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	VN_MB();
++	return v;
++}
++
++static void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	VN_MB();
++	*(volatile uint32_t *)(base + off) = v;
++	VN_MB();
++}
++
++/* no bzero(): its dc zva must never meet device memory */
++static void
++vn_zero(vm_offset_t va, uint32_t len)
++{
++	for (uint32_t o = 0; o < len; o += 4) {
++		*(volatile uint32_t *)(va + o) = 0;
++	}
++}
++
++static bool
++branch_on(uint32_t v)
++{
++	/* bit 1: hardware-gated, the off bit then only means idle (Linux skips it too); status 2: on, its NoC side is idle */
++	return (v & 1) && ((v & 2) || !(v & CBCR_OFF) || ((v >> 28) & 7) == 2);
++}
++
++/* the video clock controller answers only with the GCC video AHB clock; Venus only with its GDSC and three clocks */
++static bool
++vn_clocked(void)
++{
++	return branch_on(rd(gcc_video, GCC_VIDEO_AHB)) && (rd(vcc, VCC_GDSC + 4) & (1u << 16)) &&
++	    branch_on(rd(vcc, VCC_AHB)) && branch_on(rd(vcc, VCC_CORE)) && branch_on(rd(vcc, VCC_AXI));
++}
++
++static uint32_t
++vn_rd(uint32_t off)
++{
++	return vn_clocked() ? rd(vn, off) : 0xffffffffu;
++}
++
++static void
++vn_wr(uint32_t off, uint32_t v)
++{
++	if (vn_clocked()) {
++		wr(vn, off, v);
++	}
++}
++
++static bool
++poll(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned us)
++{
++	for (unsigned t = 0;; t++) {
++		if ((rd(base, off) & mask) == want) {
++			return true;
++		}
++		if (t >= us) {
++			return false;
++		}
++		delay(1);
++	}
++}
++
++static bool
++branch_enable(vm_offset_t base, uint32_t off, const char *name)
++{
++	uint32_t was = rd(base, off), v = was;
++	wr(base, off, was | 1);
++	for (unsigned t = 0; t < 1000 && !branch_on(v = rd(base, off)); t++) {
++		delay(1);
++	}
++	vn_say("clock %s %#x -> %#x%s\n", name, was, v, branch_on(v) ? "" : " STUCK OFF");
++	return branch_on(v);
++}
++
++/* ---- power */
++static bool
++vn_power_on(void)
++{
++	/* read-only first: the GCC is always readable */
++	uint32_t ahb = rd(gcc_video, GCC_VIDEO_AHB), axi = rd(gcc_video, GCC_VIDEO_AXI);
++	vn_axi_was_on = axi & 1;
++	vn_log("GCC video ahb %#x axi %#x xo %#x, SF TBU GDSC %#x\n", ahb, axi, rd(gcc_video, GCC_VIDEO_XO), rd(tbu_gdsc, TBU_GDSC_SF));
++	if (!branch_enable(gcc_video, GCC_VIDEO_AHB, "gcc_video_ahb") || !branch_enable(gcc_video, GCC_VIDEO_XO, "gcc_video_xo")) {
++		return false;
++	}
++	wr(gcc_video, GCC_VIDEO_AXI, axi | 1);          /* voted branch: no status to wait for (Linux: BRANCH_VOTED) */
++	delay(10);
++	vn_log("reading the video clock controller\n");
++	uint32_t g = rd(vcc, VCC_GDSC), cfg = rd(vcc, VCC_RCG_CFG);
++	vn_log("GDSC %#x status %#x, clock source cmd %#x cfg %#x, core %#x ahb %#x axi %#x\n", g, rd(vcc, VCC_GDSC + 4),
++	    rd(vcc, VCC_RCG_CMD), cfg, rd(vcc, VCC_CORE), rd(vcc, VCC_AHB), rd(vcc, VCC_AXI));
++	/* wait counts 2/8/2 as Linux gdsc.c, no hardware control, then lift the collapse */
++	g = (g & ~((0xfu << 20) | (0xfu << 16) | (0xfu << 12) | (1u << 2) | (1u << 1))) | (2u << 20) | (8u << 16) | (2u << 12);
++	wr(vcc, VCC_GDSC, g);
++	wr(vcc, VCC_GDSC, g & ~1u);
++	if (!poll(vcc, VCC_GDSC + 4, 1u << 16, 1u << 16, 2000)) {
++		vn_log("GDSC did not come up: %#x status %#x\n", rd(vcc, VCC_GDSC), rd(vcc, VCC_GDSC + 4));
++		return false;
++	}
++	wr(vcc, VCC_CORE, rd(vcc, VCC_CORE) | (3u << 13));      /* keep memory + periphery powered (Linux gdsc_force_mem_on) */
++	wr(vcc, VCC_AXI, rd(vcc, VCC_AXI) | (3u << 13));
++	delay(1);
++	/*
++	 * shortcut: core clock = 19.2 MHz XO, the reset state, which Android's own PIL loader also uses (no rate in its node).
++	 * Decoding needs video_pll0 (100-533 MHz) and a CX level to match.
++	 */
++	if (cfg & 0x71f) {
++		uint32_t cmd = rd(vcc, VCC_RCG_CMD);
++		wr(vcc, VCC_RCG_CMD, cmd | 2);                  /* force the root on while switching */
++		wr(vcc, VCC_RCG_CFG, cfg & ~0x71fu);
++		wr(vcc, VCC_RCG_CMD, cmd | 3);
++		bool ok = poll(vcc, VCC_RCG_CMD, 1, 0, 1000);
++		wr(vcc, VCC_RCG_CMD, rd(vcc, VCC_RCG_CMD) & ~2u);
++		if (!ok) {
++			vn_log("core clock did not switch to XO: cmd %#x cfg %#x\n", rd(vcc, VCC_RCG_CMD), rd(vcc, VCC_RCG_CFG));
++			return false;
++		}
++	}
++	bool ok = branch_enable(vcc, VCC_CORE, "venus_core");
++	ok &= branch_enable(vcc, VCC_AHB, "venus_ahb");
++	ok &= branch_enable(vcc, VCC_AXI, "venus_axi");
++	if (!ok || !vn_clocked()) {
++		vn_log("clocks not running: no Venus register was touched\n");
++		return false;
++	}
++	vn_log("powered and clocked: first Venus register read\n");
++	uint32_t v = vn_rd(VN_HW_VERSION);
++	vn_log("hardware version %#x = %u.%u.%u, cpu status %#x, control status %#x\n", v, v >> 28, (v >> 16) & 0xfff, v & 0xffff,
++	    vn_rd(VN_CPU_STATUS), vn_rd(VN_CTRL_STATUS));
++	return v != 0 && v != 0xffffffffu;
++}
++
++/* safe after any part of vn_power_on(); only the GCC AHB/XO branches stay on, as Linux marks them critical */
++static void
++vn_power_off(void)
++{
++	if (!branch_on(rd(gcc_video, GCC_VIDEO_AHB))) {
++		return;                         /* the video clock controller was never reachable */
++	}
++	wr(vcc, VCC_AXI, rd(vcc, VCC_AXI) & ~((3u << 13) | 1u));
++	wr(vcc, VCC_AHB, rd(vcc, VCC_AHB) & ~1u);
++	wr(vcc, VCC_CORE, rd(vcc, VCC_CORE) & ~((3u << 13) | 1u));
++	delay(10);
++	wr(vcc, VCC_GDSC, rd(vcc, VCC_GDSC) | 1);
++	bool off = poll(vcc, VCC_GDSC + 4, 1u << 15, 1u << 15, 2000);
++	if (!vn_axi_was_on) {
++		wr(gcc_video, GCC_VIDEO_AXI, rd(gcc_video, GCC_VIDEO_AXI) & ~1u);
++	}
++	vn_log("power off: GDSC status %#x (%s)\n", rd(vcc, VCC_GDSC + 4), off ? "down" : "NOT down");
++}
++
++/* ---- firmware files: vendor (ext4) /firmware, else modem (FAT) image/ */
++static int
++vn_part_read(void *ctx, uint64_t off, void *dst, uint64_t len)
++{
++	return bergamota_ufs_read_part((const char *)ctx, off, dst, len);
++}
++
++/* len bytes at off of venus.<ext>; *size = whole file */
++static int
++vn_file(const char *ext, uint32_t off, void *dst, uint32_t len, uint32_t *size)
++{
++	char path[32];
++	*size = 0;
++	if (!vn_from_vendor) {
++		snprintf(path, sizeof(path), "image/venus.%s", ext);
++		return bergamota_modem_file(path, off, dst, len, size);
++	}
++	struct e4_inode in;
++	uint64_t got = 0;
++	snprintf(path, sizeof(path), "/firmware/venus.%s", ext);
++	int err = e4_lookup(&vn_fs, path, &in);
++	if (err || (in.mode & 0xf000) != 0x8000 || in.size > VN_FW_SIZE) {
++		return err ? err : EFBIG;
++	}
++	*size = (uint32_t)in.size;
++	err = len ? e4_read(&vn_fs, &in, off, dst, len, &got) : 0;
++	return err ? err : (got == len ? 0 : EIO);
++}
++
++/* venus.mdt into vn_mdt_buf, and every segment file present with the right size; nothing is touched when false */
++static bool
++vn_fw_find(void)
++{
++	static const struct e4_dev dev = { vn_part_read, (void *)(uintptr_t)"vendor" };
++	uint32_t size = 0;
++	int err = e4_mount(&vn_fs, &dev);
++	vn_from_vendor = err == 0;
++	if (vn_from_vendor && vn_file("mdt", 0, NULL, 0, &size) != 0) {
++		e4_unmount(&vn_fs);
++		vn_from_vendor = false;
++	}
++	if (!vn_from_vendor) {
++		vn_say("no /firmware/venus.mdt in vendor (ext4 mount errno %d): trying modem:image/\n", err);
++		err = vn_file("mdt", 0, NULL, 0, &size);
++		if (err) {
++			vn_log("venus.mdt is in neither partition (errno %d)\n", err);
++			return false;
++		}
++	}
++	if (size < 52 || size > VN_MDT_MAX || !(vn_mdt_buf = kalloc_data(VN_MDT_MAX, Z_WAITOK | Z_ZERO)) ||
++	    vn_file("mdt", 0, vn_mdt_buf, size, &size) != 0) {
++		vn_log("venus.mdt: %u bytes, not readable\n", size);
++		return false;
++	}
++	vn_mdt_len = size;
++	const char *bad = vn_mdt_parse(vn_mdt_buf, size, VN_FW_PA, VN_FW_SIZE, &vn_img);
++	vn_log("venus.mdt from %s: %u bytes, %u headers, link base %#x, uses %#x: %s\n", vn_from_vendor ? "vendor:/firmware" : "modem:image",
++	    size, vn_img.phnum, vn_img.base, vn_img.size, bad ? bad : "ok");
++	for (uint32_t i = 0; !bad && i < vn_img.phnum; i++) {
++		struct vn_seg s;
++		char ext[8];
++		if (!vn_mdt_seg(vn_mdt_buf, &vn_img, i, &s) || s.filesz == 0) {
++			continue;
++		}
++		snprintf(ext, sizeof(ext), "b%02u", i);
++		if (vn_file(ext, 0, NULL, 0, &size) != 0 || size != s.filesz) {
++			vn_log("venus.%s: %u bytes, want %u\n", ext, size, s.filesz);
++			bad = "segment";
++		}
++	}
++	return bad == NULL;
++}
++
++static bool
++vn_fw_copy(void)
++{
++	uint8_t *chunk = kalloc_data(VN_CHUNK, Z_WAITOK);
++	vm_offset_t va = ml_io_map_unmappable(VN_FW_PA, VN_FW_SIZE, VM_WIMG_WCOMB);
++	bool ok = chunk && va;
++	if (ok) {
++		vn_zero(va, vn_img.size);
++	}
++	for (uint32_t i = 0; ok && i < vn_img.phnum; i++) {
++		struct vn_seg s;
++		char ext[8];
++		if (!vn_mdt_seg(vn_mdt_buf, &vn_img, i, &s)) {
++			continue;
++		}
++		snprintf(ext, sizeof(ext), "b%02u", i);
++		for (uint32_t o = 0; ok && o < s.filesz; o += VN_CHUNK) {
++			uint32_t n = MIN(VN_CHUNK, s.filesz - o), size;
++			ok = vn_file(ext, o, chunk, n, &size) == 0;
++			if (ok) {
++				memcpy((void *)(va + s.off + o), chunk, n);
++			}
++		}
++		vn_say("segment %u: %#x bytes at carve-out+%#x (memory %#x)%s\n", i, s.filesz, s.off, s.memsz, ok ? "" : " READ FAILED");
++	}
++	VN_MB();
++	if (va) {
++		ml_io_unmap(va, VN_FW_SIZE);    /* no kernel mapping may exist once TrustZone owns the region */
++	}
++	if (chunk) {
++		kfree_data(chunk, VN_CHUNK);
++	}
++	return ok;
++}
++
++/* ---- TrustZone */
++static bool
++vn_scm(const char *name, uint32_t fn, uint32_t info, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
++{
++	uint64_t x[7] = { 0x42000000u | fn, info, a, b, c, d, 0 };
++	vn_log("SCM %s(%#llx, %#llx, %#llx, %#llx)\n", name, a, b, c, d);
++	VN_MB();
++	bool done = bergamota_scm(x);
++	VN_MB();
++	vn_log("SCM %s: completed %u status %d result %d\n", name, done, (int32_t)x[0], (int32_t)x[1]);
++	return done && (int32_t)x[0] == 0 && (int32_t)x[1] == 0;
++}
++
++static bool
++vn_fw_boot(void)
++{
++	/* the .mdt itself as metadata, like Android's subsys-pil-tz and the GPU zap loader; TrustZone copies it during the call */
++	vm_offset_t shm = ml_io_map_unmappable(VN_HFI_PA, VN_UC_BYTES, VM_WIMG_WCOMB);
++	if (!shm) {
++		vn_log("HFI memory mapping failed\n");
++		return false;
++	}
++	vn_shm = (volatile uint32_t *)shm;
++	vn_log("first write to the HFI memory at %#x\n", VN_HFI_PA);
++	vn_zero(shm, VN_UC_BYTES);
++	memcpy((void *)shm, vn_mdt_buf, vn_mdt_len);
++	VN_MB();
++	vn_pas_init = true;                     /* from here vn_stop() must ask TrustZone to let go */
++	if (!vn_scm("PAS INIT_IMAGE", 0x0201, 0x82, VN_PAS_ID, VN_HFI_PA, 0, 0) ||
++	    !vn_scm("PAS MEM_SETUP", 0x0202, 3, VN_PAS_ID, VN_FW_PA, vn_img.size, 0) || !vn_fw_copy()) {
++		return false;
++	}
++	vn_started = true;                      /* even when it fails: treat the ARM9 as possibly running */
++	if (!vn_scm("PAS AUTH_AND_RESET", 0x0205, 1, VN_PAS_ID, 0, 0, 0)) {
++		return false;
++	}
++	/* content protection windows: everything below the non-secure window, and the secure non-pixel window (both from the DT) */
++	return vn_scm("MEM_PROTECT_VIDEO_VAR", 0x0c08, 4, 0, 0x70800000u, 0x01000000u, 0x24800000u);
++}
++
++/* memory path: SMMU TBU power, NoC votes, the three non-secure streams */
++static bool
++vn_bus_on(void)
++{
++	static const unsigned sid[] = { 0x10a0, 0x10a8, 0x10b0 };       /* <0x10a0 mask 8>, <0x10b0> */
++	uint32_t g = rd(tbu_gdsc, TBU_GDSC_SF);
++	if (!(g & GDSC_ON)) {
++		wr(tbu_gdsc, TBU_GDSC_SF, g & ~1u);     /* our vote; left in place, other masters share this TBU */
++		if (!poll(tbu_gdsc, TBU_GDSC_SF, GDSC_ON, GDSC_ON, 2000)) {
++			vn_log("SF TBU GDSC stays off: %#x\n", rd(tbu_gdsc, TBU_GDSC_SF));
++			return false;
++		}
++	}
++	int err = EBUSY;
++	for (unsigned t = 0; t < 100 && (err = bergamota_rpmh_mmnoc_sf_max()) == EBUSY; t++) {
++		vn_sleep(20);
++	}
++	if (err) {
++		vn_log("multimedia NoC vote failed (errno %d)\n", err);
++		return false;
++	}
++	(void)bergamota_smmu_probe_sid(0x10b2, 1);      /* read-only: the firmware's own stream, TrustZone's business */
++	for (unsigned i = 0; i < 3; i++) {
++		err = EBUSY;
++		for (unsigned t = 0; t < 100 && (err = bergamota_smmu_map_sid(sid[i])) == EBUSY; t++) {
++			vn_sleep(10);
++		}
++		if (err) {
++			vn_log("stream %#x not mapped (errno %d)\n", sid[i], err);
++			return false;
++		}
++	}
++	return true;
++}
++
++/* ---- HFI */
++static void
++vn_text(const char *what, const volatile uint8_t *p, uint32_t len)
++{
++	char s[161];
++	uint32_t n = 0;
++	for (; n < sizeof(s) - 1 && n < len && p[n]; n++) {
++		s[n] = p[n] >= 0x20 && p[n] < 0x7f ? (char)p[n] : ' ';
++	}
++	s[n] = 0;
++	vn_log("%s: \"%s\"\n", what, s);
++}
++
++/* print everything the firmware queued; returns the packet types seen: 1 SYS_INIT done without error, 2 version, 4 error */
++static unsigned
++vn_drain(void)
++{
++	static uint32_t p[VN_PKT_W];
++	unsigned seen = 0;
++	int n;
++	for (unsigned k = 0; k < 64 && (n = vn_q_get(vn_shm, VN_Q_MSG, p)) != 0; k++) {
++		if (n < 0) {
++			vn_log("message queue is damaged\n");
++			return seen | 4;
++		}
++		uint32_t kept = MIN((uint32_t)n, VN_PKT_W);
++		vn_log("message %#x, %d words: %#x %#x %#x\n", p[1], n, kept > 2 ? p[2] : 0, kept > 3 ? p[3] : 0, kept > 4 ? p[4] : 0);
++		if (p[1] == HFI_MSG_SYS_INIT && kept >= 4) {
++			vn_log("SYS_INIT done: error %#x, %u properties\n", p[2], p[3]);
++			seen |= p[2] == 0 ? 1 : 4;
++		} else if (p[1] == HFI_MSG_SYS_PROPERTY && kept > 4 && p[3] == HFI_PROP_IMAGE_VERSION) {
++			vn_text("firmware version", (const uint8_t *)(p + 4), (kept - 4) * 4);
++			seen |= 2;
++		} else if (p[1] == HFI_MSG_EVENT_NOTIFY) {
++			seen |= 4;
++		}
++	}
++	for (unsigned k = 0; k < 64 && (n = vn_q_get(vn_shm, VN_Q_DBG, p)) > 0; k++) {
++		if (p[1] == HFI_MSG_SYS_DEBUG && n > 6) {
++			vn_text("firmware says", (const uint8_t *)(p + 6), (MIN((uint32_t)n, VN_PKT_W) - 6) * 4);
++		}
++	}
++	return seen;
++}
++
++static void
++vn_ring(void)
++{
++	vn_wr(VN_SOFTINT, 1u << 15);
++}
++
++static void
++vn_why(void)
++{
++	uint32_t fsr = 0, fsynr = 0, gfsr = 0;
++	uint64_t far = 0;
++	int err = bergamota_smmu_fault_status(&fsr, &far, &fsynr, &gfsr);
++	vn_log("control status %#x cpu status %#x irq %#x; SMMU (errno %d) FSR %#x FAR %#llx FSYNR %#x global %#x\n", vn_rd(VN_CTRL_STATUS),
++	    vn_rd(VN_CPU_STATUS), vn_rd(VN_INTR_STATUS), err, fsr, far, fsynr, gfsr);
++	vn_text("firmware's last words", (const volatile uint8_t *)(vn_shm + VN_SFR_OFF / 4 + 1), VN_SFR_BYTES - 4);
++}
++
++static bool
++vn_hfi_run(void)
++{
++	uint32_t p[4], st = 0;
++	vn_zero((vm_offset_t)vn_shm, VN_UC_BYTES);
++	vn_hfi_init(vn_shm, VN_HFI_PA);
++	vn_wr(VN_UC_ADDR, VN_HFI_PA);
++	vn_wr(VN_UC_SIZE, VN_UC_BYTES);
++	vn_wr(VN_QTBL_ADDR, VN_HFI_PA);
++	vn_wr(VN_QTBL_VALID, 1);
++	vn_wr(VN_SFR_ADDR, VN_HFI_PA + VN_SFR_OFF);
++	vn_wr(VN_INTR_MASK, 8);                 /* as Linux; the GIC line (SPI 174) stays disabled, this code polls */
++	vn_log("queues at %#x, starting the HFI core\n", VN_HFI_PA);
++	vn_wr(VN_CTRL_INIT, 1);
++	/* Linux allows 100 ms at 100 MHz; the core runs at 19.2 MHz here */
++	for (unsigned t = 0; t < 2000 && !(st = vn_rd(VN_CTRL_STATUS)); t++) {
++		vn_sleep(1);
++	}
++	if (st == 0 || st == 0xffffffffu || (st & 0xfe)) {
++		vn_log("HFI core did not start\n");
++		vn_why();
++		return false;
++	}
++	vn_hfi_up = true;
++	vn_log("HFI core up, control status %#x\n", st);
++	vn_pkt_sys_init(p);
++	(void)vn_q_put(vn_shm, VN_Q_CMD, p);
++	vn_pkt_image_version(p);
++	(void)vn_q_put(vn_shm, VN_Q_CMD, p);
++	vn_ring();
++	unsigned seen = 0;
++	for (unsigned t = 0; t < 3000 && (seen & 3) != 3 && !(seen & 4); t++) {
++		vn_sleep(1);
++		seen |= vn_drain();
++	}
++	vn_wr(VN_A2H_CLEAR, 1);
++	vn_wr(VN_INTR_CLEAR, vn_rd(VN_INTR_STATUS));
++	vn_log("answer to SYS_INIT: %s, version: %s\n", (seen & 1) ? "yes" : "NO", (seen & 2) ? "yes" : "NO");
++	if ((seen & 7) != 3) {
++		vn_why();
++	}
++	return (seen & 7) == 3;
++}
++
++static bool
++vn_wait_status(uint32_t bit)
++{
++	for (unsigned t = 0; t < 300; t++) {
++		uint32_t c = vn_rd(VN_CPU_STATUS), s = vn_rd(VN_CTRL_STATUS);
++		if (c != 0xffffffffu && s != 0xffffffffu && (c & 1) && (s & bit)) {
++			return true;
++		}
++		vn_sleep(1);
++	}
++	return false;
++}
++
++/* the one way out, from any stage; false when the power had to stay on */
++static bool
++vn_stop(void)
++{
++	if (vn_hfi_up) {
++		/* power-collapse handshake of HFI 4xx: idle, PC_PREP, ready */
++		bool idle = vn_wait_status(VN_ST_IDLE);
++		uint32_t p[2];
++		vn_pkt_pc_prep(p);
++		(void)vn_q_put(vn_shm, VN_Q_CMD, p);
++		vn_ring();
++		vn_log("firmware %s, %s for power off\n", idle ? "idle" : "NOT idle", vn_wait_status(VN_ST_PC_READY) ? "ready" : "NOT ready");
++		(void)vn_drain();
++	}
++	if (vn_started) {
++		uint32_t h = vn_rd(VN_AXI_HALT);
++		vn_wr(VN_AXI_HALT, h | (1u << 16));
++		bool halted = false;
++		for (unsigned t = 0; t < 500 && vn_clocked() && !(halted = (rd(vn, VN_AXI_HALT_STATUS) & (1u << 24)) != 0); t++) {
++			vn_sleep(1);
++		}
++		vn_log("ARM9 bus port %s\n", halted ? "halted" : "NOT halted");
++	}
++	if (vn_pas_init && !vn_scm("PAS SHUTDOWN", 0x0206, 1, VN_PAS_ID, 0, 0, 0) && vn_started) {
++		/* cutting power or clocks under a running core can hang the NoC */
++		vn_log("TrustZone did not stop the core: power and clocks are LEFT ON, restart the phone\n");
++		return false;
++	}
++	vn_sleep(10);
++	vn_power_off();
++	return true;
++}
++
++static void
++vn_thread(void *arg, wait_result_t w)
++{
++	(void)w;
++	unsigned stage = (unsigned)(uintptr_t)arg, delay_s = 120;
++	bool ok = false;
++	(void)PE_parse_boot_argn("bergamotavenusdelay", &delay_s, sizeof(delay_s));
++	vn_log("stage %u starts in %u s\n", stage, delay_s);
++	vn_sleep(delay_s * 1000);
++	bool fw = vn_fw_find();                 /* read-only; before any power, and only a note in stage 1 */
++	if (stage >= 2 && !fw) {
++		vn_log("no usable firmware: nothing was touched\n");
++		goto out;
++	}
++	/* not ml_io_map(): its permanent range is exhausted by now and it panics instead of failing (phone, 29-12; same as wce.regs) */
++	vn = ml_io_map_unmappable(VN_PA, VN_SIZE, VM_WIMG_IO);
++	vcc = ml_io_map_unmappable(VCC_PA, 0x1000, VM_WIMG_IO);
++	gcc_video = ml_io_map_unmappable(GCC_VIDEO_PA, 0x1000, VM_WIMG_IO);
++	tbu_gdsc = ml_io_map_unmappable(TBU_GDSC_PA, 0x1000, VM_WIMG_IO);
++	if (!vn || !vcc || !gcc_video || !tbu_gdsc) {
++		vn_log("register mapping failed\n");
++		goto out;
++	}
++	ok = vn_power_on();
++	if (ok && stage >= 2) {
++		ok = vn_bus_on() && vn_fw_boot();
++	}
++	if (ok && stage >= 3) {
++		ok = vn_hfi_run();
++	}
++	ok &= vn_stop();
++out:
++	if (vn_from_vendor) {
++		e4_unmount(&vn_fs);
++	}
++	vn_log("stage %u finished: %s\n", stage, ok ? "PASS" : "FAIL");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++bergamota_venus_start(void)
++{
++	unsigned stage = 0;
++	thread_t thread;
++	(void)PE_parse_boot_argn("bergamotavenus", &stage, sizeof(stage));
++	if (stage == 0) {
++		return;                         /* off by default: no log line, no mapping */
++	}
++	if (stage > 3) {
++		vn_log("stage %u does not exist (1..3): not run\n", stage);
++	} else if (kernel_thread_start(vn_thread, (void *)(uintptr_t)stage, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+--- a/bsd/dev/bergamota_venus_hfi.h
++++ b/bsd/dev/bergamota_venus_hfi.h
+@@ -0,0 +1,219 @@
++/*
++ * Venus HFI (host <-> firmware) shared memory and packets, and the .mdt header check. Pure logic, no hardware access: also built on
++ * the host by work/venus/uji-hfi.c. Layouts and numbers are the ones Linux drivers/media/platform/qcom/venus uses for HFI 4xx.
++ */
++#ifndef _BERGAMOTA_VENUS_HFI_H_
++#define _BERGAMOTA_VENUS_HFI_H_
++
++#if defined(__arm64__)
++#define VN_MB()                 __asm__ volatile ("dsb sy" ::: "memory")
++#else
++#define VN_MB()                 __sync_synchronize()
++#endif
++
++/* ---- shared memory: table header (6 words), 3 queue headers (14 words each), then the queues, then the SFR page */
++#define VN_NQ                   3u
++#define VN_Q_CMD                0u              /* host -> firmware */
++#define VN_Q_MSG                1u              /* firmware -> host */
++#define VN_Q_DBG                2u
++#define VN_TBL_W                6u
++#define VN_QH_W                 14u
++#define VN_TABLE_BYTES          ((VN_TBL_W + VN_NQ * VN_QH_W) * 4u)
++#define VN_Q_W                  (1024u * 50u * 16u / 4u)        /* one queue, in words */
++#define VN_SFR_OFF              ((VN_TABLE_BYTES + VN_NQ * VN_Q_W * 4u + 0xfffu) & ~0xfffu)
++#define VN_SFR_BYTES            0x1000u
++#define VN_UC_BYTES             ((VN_SFR_OFF + VN_SFR_BYTES + 0x1000u + 0xfffffu) & ~0xfffffu)
++/* queue header words */
++#define VN_QH_STATUS            0u
++#define VN_QH_ADDR              1u
++#define VN_QH_TYPE              2u
++#define VN_QH_SIZE              3u
++#define VN_QH_RX_WM             6u
++#define VN_QH_TX_WM             7u
++#define VN_QH_RX_REQ            8u
++#define VN_QH_TX_REQ            9u
++#define VN_QH_RD                12u
++#define VN_QH_WR                13u
++
++#define HFI_CMD_SYS_INIT        0x10001u
++#define HFI_CMD_SYS_PC_PREP     0x10002u
++#define HFI_CMD_SYS_GET_PROPERTY 0x10006u
++#define HFI_MSG_SYS_INIT        0x20001u
++#define HFI_MSG_SYS_DEBUG       0x20004u
++#define HFI_MSG_SYS_PROPERTY    0x2000au
++#define HFI_MSG_EVENT_NOTIFY    0x21001u
++#define HFI_PROP_IMAGE_VERSION  6u
++#define VN_PKT_W                256u            /* largest packet kept here; longer ones are cut */
++
++static inline volatile uint32_t *
++vn_qh(volatile uint32_t *m, unsigned q)
++{
++	return m + VN_TBL_W + q * VN_QH_W;
++}
++
++static inline volatile uint32_t *
++vn_qd(volatile uint32_t *m, unsigned q)
++{
++	return m + VN_TABLE_BYTES / 4u + q * VN_Q_W;
++}
++
++/* m: zeroed shared memory of VN_UC_BYTES, iova: its address for the firmware */
++static inline void
++vn_hfi_init(volatile uint32_t *m, uint32_t iova)
++{
++	m[0] = 0;
++	m[1] = VN_TABLE_BYTES;
++	m[2] = VN_TBL_W * 4u;
++	m[3] = VN_QH_W * 4u;
++	m[4] = m[5] = VN_NQ;
++	for (unsigned q = 0; q < VN_NQ; q++) {
++		volatile uint32_t *h = vn_qh(m, q);
++		h[VN_QH_STATUS] = 1;
++		h[VN_QH_ADDR] = iova + VN_TABLE_BYTES + q * VN_Q_W * 4u;
++		h[VN_QH_TYPE] = 0x01010000u | q;
++		h[VN_QH_SIZE] = VN_Q_W;
++		h[VN_QH_RX_WM] = h[VN_QH_TX_WM] = 1;
++		h[VN_QH_RX_REQ] = q != VN_Q_DBG;
++	}
++	m[VN_SFR_OFF / 4u] = VN_SFR_BYTES;
++	VN_MB();
++}
++
++/* queue one packet (pkt[0] = its size in bytes); false when it does not fit */
++static inline bool
++vn_q_put(volatile uint32_t *m, unsigned q, const uint32_t *pkt)
++{
++	volatile uint32_t *h = vn_qh(m, q), *d = vn_qd(m, q);
++	uint32_t n = pkt[0] / 4u, rd = h[VN_QH_RD], wr = h[VN_QH_WR];
++	if (n == 0 || rd >= VN_Q_W || wr >= VN_Q_W || (wr >= rd ? VN_Q_W - (wr - rd) : rd - wr) <= n) {
++		return false;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		d[(wr + i) % VN_Q_W] = pkt[i];
++	}
++	VN_MB();
++	h[VN_QH_WR] = (wr + n) % VN_Q_W;
++	VN_MB();
++	return true;
++}
++
++/*
++ * Take one packet: its length in words (the first VN_PKT_W of them in out), 0 = queue empty, -1 = the firmware's indices or
++ * packet size make no sense (the queue is then emptied).
++ */
++static inline int
++vn_q_get(volatile uint32_t *m, unsigned q, uint32_t out[VN_PKT_W])
++{
++	volatile uint32_t *h = vn_qh(m, q), *d = vn_qd(m, q);
++	uint32_t rd = h[VN_QH_RD], wr = h[VN_QH_WR];
++	VN_MB();
++	if (rd == wr) {
++		return 0;
++	}
++	if (rd >= VN_Q_W || wr >= VN_Q_W) {
++		h[VN_QH_RD] = h[VN_QH_WR] = 0;
++		return -1;
++	}
++	uint32_t avail = (wr + VN_Q_W - rd) % VN_Q_W, n = d[rd] / 4u;
++	if (n < 2 || n > avail) {
++		h[VN_QH_RD] = wr;
++		return -1;
++	}
++	for (uint32_t i = 0; i < n && i < VN_PKT_W; i++) {
++		out[i] = d[(rd + i) % VN_Q_W];
++	}
++	VN_MB();
++	h[VN_QH_RD] = (rd + n) % VN_Q_W;
++	VN_MB();
++	return (int)n;
++}
++
++/* ---- commands; each returns nothing, pkt[0] is the size in bytes */
++static inline void
++vn_pkt_sys_init(uint32_t *p)
++{
++	p[0] = 12;
++	p[1] = HFI_CMD_SYS_INIT;
++	p[2] = 1;                       /* HFI_VIDEO_ARCH_OX */
++}
++
++static inline void
++vn_pkt_image_version(uint32_t *p)
++{
++	p[0] = 16;
++	p[1] = HFI_CMD_SYS_GET_PROPERTY;
++	p[2] = 1;
++	p[3] = HFI_PROP_IMAGE_VERSION;
++}
++
++static inline void
++vn_pkt_pc_prep(uint32_t *p)
++{
++	p[0] = 8;
++	p[1] = HFI_CMD_SYS_PC_PREP;
++}
++
++/* ---- venus.mdt: 32-bit ELF header, program headers and the hash segment */
++struct vn_mdt {
++	uint32_t len, phoff, phnum, base, size; /* base: link address of the carve-out's first byte; size: bytes used, whole 4K pages */
++};
++
++struct vn_seg {
++	uint32_t file_off, off, filesz, memsz;  /* off: from the start of the carve-out */
++};
++
++static inline uint32_t
++vn_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++/* program header i: true when it is a segment to load (then *s is filled in) */
++static inline bool
++vn_mdt_seg(const uint8_t *m, const struct vn_mdt *t, uint32_t i, struct vn_seg *s)
++{
++	const uint8_t *p = m + t->phoff + 32u * i;
++	*s = (struct vn_seg) { vn_le32(p + 4), vn_le32(p + 12) - t->base, vn_le32(p + 16), vn_le32(p + 20) };
++	return vn_le32(p) == 1 && s->memsz != 0 && (vn_le32(p + 24) & (7u << 24)) != (2u << 24);
++}
++
++/* NULL when the image can be loaded at pa (cap bytes), else what is wrong */
++static inline const char *
++vn_mdt_parse(const uint8_t *m, uint32_t len, uint32_t pa, uint32_t cap, struct vn_mdt *t)
++{
++	uint64_t lo = ~0ull, hi = 0;
++	bool reloc = false, hash = false;
++	struct vn_seg s;
++
++	if (len < 52 || vn_le32(m) != 0x464c457fu || m[4] != 1 || m[5] != 1 || m[42] != 32 || m[43] != 0) {
++		return "not a 32-bit ELF";
++	}
++	*t = (struct vn_mdt) { len, vn_le32(m + 28), (uint32_t)(m[44] | m[45] << 8), 0, 0 };
++	if (t->phnum == 0 || t->phnum > 64 || t->phoff < 52 || (uint64_t)t->phoff + 32u * t->phnum > len) {
++		return "program headers outside the file";
++	}
++	for (uint32_t i = 0; i < t->phnum; i++) {
++		const uint32_t flags = vn_le32(m + t->phoff + 32u * i + 24);
++		hash |= (flags & (7u << 24)) == (2u << 24);
++		if (!vn_mdt_seg(m, t, i, &s)) {
++			continue;
++		}
++		if (s.filesz > s.memsz) {
++			return "segment larger in the file than in memory";
++		}
++		reloc |= (flags & (1u << 27)) != 0;
++		lo = s.off < lo ? s.off : lo;                           /* base is still 0: off is the link address */
++		hi = (uint64_t)s.off + s.memsz > hi ? (uint64_t)s.off + s.memsz : hi;
++	}
++	if (hi == 0 || !hash) {
++		return "no loadable segment or no hash segment";
++	}
++	t->base = reloc ? (uint32_t)lo : pa;
++	hi = (hi + 0xfffu) & ~0xfffull;
++	if (lo < t->base || hi - t->base > cap) {
++		return "does not fit the carve-out";
++	}
++	t->size = (uint32_t)(hi - t->base);
++	return NULL;
++}
++#endif
