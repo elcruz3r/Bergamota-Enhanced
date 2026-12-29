@@ -7,9 +7,6 @@
 #define ENXERTO_IOS	18
 #endif
 
-#define GRID		14	/* ground dot pitch, px */
-#define DOT_R4		10	/* ground dot radius in quarter pixels (2.5 px) */
-
 static inline uint32_t mix(uint32_t bg, uint32_t fg, unsigned a15)
 {
 	if (a15 >= 15)
@@ -25,42 +22,33 @@ static inline volatile uint32_t *px(int x, int y)
 	return con_fb + y * (FB_STRIDE / 4) + x;
 }
 
-/* One GRID x GRID tile of the ground, the dot anti-aliased by 4x4 supersampling. */
-static uint32_t tile[GRID * GRID];
-static int tile_ready;
+#define DOT_CELL	24	/* px between the ground's dots, every other row shifted by half */
+#define GLOW_X		(FB_W / 2)
+#define GLOW_Y		(FB_H - 1200)	/* behind Newton's head: the dots are largest here */
+#define GLOW_R		1150
 
-static void make_tile(void)
+/* The dark ground: a halftone glow. Neutral grey on purpose, nf_fill (numfill.h) recolours only what is greener than blue. */
+void art_ground(int x0, int y0, int w, int h)
 {
-	for (int y = 0; y < GRID; y++)
-		for (int x = 0; x < GRID; x++) {
-			unsigned in = 0;
-			for (int sy = 0; sy < 4; sy++)
-				for (int sx = 0; sx < 4; sx++) {
-					int dx = (x * 4 + sx) * 2 + 1 - GRID * 4, dy = (y * 4 + sy) * 2 + 1 - GRID * 4;	/* eighth px from centre */
-					if (dx * dx + dy * dy <= (DOT_R4 * 2) * (DOT_R4 * 2))
-						in++;
-				}
-			tile[y * GRID + x] = mix(ID_LIME, ID_DOT, in * 15 / 16);
-		}
-	tile_ready = 1;
-}
-
-void art_ground(int x, int y, int w, int h)
-{
-	if (!tile_ready)
-		make_tile();
-	if (x < 0) { w += x; x = 0; }
-	if (y < 0) { h += y; y = 0; }
-	if (x + w > FB_W) w = FB_W - x;
-	if (y + h > FB_H) h = FB_H - y;
-	for (int j = y; j < y + h; j++) {
-		const uint32_t *row = tile + (j % GRID) * GRID;
-		volatile uint32_t *d = px(x, j);
-		int tx = x % GRID;
-		for (int i = 0; i < w; i++) {
-			d[i] = row[tx];
-			if (++tx == GRID)
-				tx = 0;
+	if (x0 < 0) { w += x0; x0 = 0; }
+	if (y0 < 0) { h += y0; y0 = 0; }
+	if (x0 + w > FB_W) w = FB_W - x0;
+	if (y0 + h > FB_H) h = FB_H - y0;
+	for (int y = y0; y < y0 + h; y++) {
+		volatile uint32_t *d = px(0, y);
+		int row = y / DOT_CELL, shift = (row & 1) * (DOT_CELL / 2), last = -1, r = 0;
+		int cy = row * DOT_CELL + DOT_CELL / 2 - GLOW_Y, dy = (y % DOT_CELL) * 2 + 1 - DOT_CELL;	/* dy, dx: half px */
+		for (int x = x0; x < x0 + w; x++) {
+			int col = (x + shift) / DOT_CELL, dx = (x + shift) % DOT_CELL * 2 + 1 - DOT_CELL, in;
+			if (col != last) {	/* the dot's radius, half px: 17 in the glow, 3 far from it */
+				int cx = col * DOT_CELL + DOT_CELL / 2 - shift - GLOW_X;
+				r = 17 - (cx * cx + cy * cy) / (GLOW_R * GLOW_R / 14);
+				if (r < 3)
+					r = 3;
+				last = col;
+			}
+			in = (r * r - dx * dx - dy * dy) * 15 / (4 * r) + 8;	/* anti-aliased edge, 0..15 */
+			d[x] = in <= 0 ? ID_GROUND : mix(ID_GROUND, ID_DOT, in > 15 ? 15 : (unsigned)in);
 		}
 	}
 }
@@ -339,5 +327,5 @@ void art_stage_front(int portrait_w, int row0, int row1)
 		int y = row0 > STAGE_PANEL_Y ? row0 : STAGE_PANEL_Y;
 		con_rect(0, y, FB_W, (row1 < FB_H ? row1 : FB_H) - y, ID_INK);
 	}
-	art_image_rows(ART_WORDMARK, (FB_W - art_image_w(ART_WORDMARK)) / 2, STAGE_WORD_Y, ID_INK, row0, row1);
+	art_image_rows(ART_WORDMARK, (FB_W - art_image_w(ART_WORDMARK)) / 2, STAGE_WORD_Y, ID_PAPER, row0, row1);
 }

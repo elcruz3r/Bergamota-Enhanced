@@ -64,6 +64,8 @@ struct fb_platform {
 	void (*set_ufs_depth)(void *ctx, int n);
 	/* `oem gpt`: report what the GPT scan found through fb_info() */
 	void (*gpt_info)(void *ctx, struct fb *fb);
+	/* getvar bergamota-draw: numbers of the last screen change; may be NULL */
+	void (*draw)(void *ctx, char *out, unsigned cap);
 	/* getvar usb-speed: "high", "super", "full", ...; may be NULL */
 	const char *(*usb_speed)(void *ctx);
 	/* getvar bergamota-charger (raw=0) / bergamota-charger-raw (raw=1): at most 47 characters into buf; may be NULL */
@@ -94,6 +96,7 @@ struct fb {
 	/* long operation in progress (screen): kind, partition, bytes done / total, bytes done inside the current callback */
 	int op_kind;
 	char op_name[16];
+	char label[16];		/* oem label: the host's name for the image it sends ("v45"), for the screen; one flash long */
 	uint64_t op_done, op_total, op_sub;
 	uint64_t wr_bytes;	/* bytes flashed since boot (all pieces) */
 	uint64_t staged_len;	/* bytes at dl_buf that `upload` sends (oem hash result), 0 = none */

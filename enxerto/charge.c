@@ -10,6 +10,7 @@
 #define PORTRAIT_W	1000			/* smaller than fastboot's: the percentage stays clear of the hair */
 #define NUM_Y		(FB_H - 1710)		/* the giant percentage; its foot just touching the hair */
 #define NUM_GAP		6
+#define DIGIT_DIM	0xff43473aU	/* the part of the percentage that is not charged yet */
 #define PCT_GAP		18
 #define IN_X		96
 #define IN_W		(FB_W - 2 * IN_X)
@@ -97,18 +98,20 @@ static void parts_line(int y, enum art_font f, uint32_t fg, const char *const *p
 	art_text_centered(f, y, fg, buf);
 }
 
-/* ---- the giant percentage: white Archivo digits and a small %, in front of the ground, behind the portrait ---- */
+/* ---- the giant percentage: Archivo digits and a small %, in front of the ground, behind the portrait ---- */
 
-static void numerals(const char *digits, int avail)
+static void numerals(const char *digits, int avail, unsigned soc, uint32_t lit)
 {
 	int dw = art_big_w(digits, NUM_GAP), pw = art_image_w(ART_PCT);
 	int with_pct = avail && dw + PCT_GAP + pw <= FB_W - 2 * 40;	/* "100" leaves no room for it */
 	int w = dw + (with_pct ? PCT_GAP + pw : 0), x = (FB_W - w) / 2, h = art_big_h();
 
 	art_ground(0, NUM_Y, FB_W, h);
-	art_big(x, NUM_Y, NUM_GAP, ID_WHITE, digits, NUM_Y, NUM_Y + h);
+	int full = NUM_Y + h - h * (int)soc / 100;	/* filled from the bottom like the boot screen */
+	art_big(x, NUM_Y, NUM_GAP, DIGIT_DIM, digits, NUM_Y, full);
+	art_big(x, NUM_Y, NUM_GAP, lit, digits, full, NUM_Y + h);
 	if (with_pct)
-		art_image(ART_PCT, x + dw + PCT_GAP, NUM_Y + 8, ID_WHITE);
+		art_image(ART_PCT, x + dw + PCT_GAP, NUM_Y + 8, ID_PAPER);
 	art_stage_front(PORTRAIT_W, NUM_Y, NUM_Y + h);
 }
 
@@ -121,13 +124,13 @@ static void pill(enum charge_state st, int low)
 	if (st == CHARGE_CHARGING)
 		art_pill(FB_W / 2, STAGE_PILL_Y, ID_LEAF, ID_PAPER, "CHARGING");
 	else if (st == CHARGE_FULL)
-		art_pill(FB_W / 2, STAGE_PILL_Y, ID_INK, ID_LIME, "CHARGED");
+		art_pill(FB_W / 2, STAGE_PILL_Y, ID_LIME, ID_INK, "CHARGED");
 	else if (st == CHARGE_UNAVAILABLE)
-		art_pill(FB_W / 2, STAGE_PILL_Y, ID_INK, ID_PAPER, "BATTERY");
+		art_pill(FB_W / 2, STAGE_PILL_Y, STAGE_TRACK, ID_PAPER, "BATTERY");
 	else if (low)
 		art_pill(FB_W / 2, STAGE_PILL_Y, ID_ALERT, ID_PAPER, "LOW BATTERY");
 	else
-		art_pill(FB_W / 2, STAGE_PILL_Y, ID_INK, ID_PAPER, "NOT CHARGING");
+		art_pill(FB_W / 2, STAGE_PILL_Y, STAGE_TRACK, ID_PAPER, "NOT CHARGING");
 }
 
 /* 20 segments of 5 %, lit in lime (alert red when low and not charging). */
@@ -267,8 +270,8 @@ void charge_ui_update(const struct charge_view *v)
 		sb_str(&bs, parts[i]);
 	}
 
-	if (!cur_valid || soc != cur_soc || avail != cur_avail)
-		numerals(digits, avail);
+	if (!cur_valid || soc != cur_soc || avail != cur_avail || low != cur_low)
+		numerals(digits, avail, soc, low ? STAGE_ALERT : ID_LIME);
 	if (!cur_valid || v->state != cur_state || low != cur_low)
 		pill(v->state, low);
 	if (!cur_valid || segs != cur_segs || low != cur_low)
@@ -302,6 +305,17 @@ void charge_ui_notice(const char *s, uint32_t fg)
 	if (*s)
 		art_text_centered(ART_MONO22, NOTICE_Y, fg == FBUI_ERR_COLOR ? STAGE_ALERT : fg == TEXT ? ID_LIME : fg, s);
 	copy(cur_notice, s);
+}
+
+void charge_ui_redraw(const struct charge_view *v)
+{
+	static char keep[STR_MAX];
+	uint32_t fg = cur_notice_fg;
+
+	copy(keep, cur_notice);
+	charge_ui_init();
+	charge_ui_update(v);
+	charge_ui_notice(keep, fg);
 }
 
 void charge_ui_diag(const char *l0, const char *l1)

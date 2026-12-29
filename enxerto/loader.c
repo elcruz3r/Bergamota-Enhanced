@@ -19,6 +19,15 @@
 #include "fdt.h"
 #include "inflate.h"
 #include "loader.h"
+#include "trans.h"
+
+static uint64_t ms_now(void)
+{
+	uint64_t t, f;
+	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t) : : "memory");
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+	return f < 1000 ? 0 : t / (f / 1000);
+}
 #include "mmu.h"
 
 #define BOOT_LINE_LENGTH	608
@@ -91,8 +100,6 @@ static int magic_ok(const char *m)
 }
 
 /* Boot screen progress: INFLATE spans permille 100..900 over all segments' output bytes. */
-#define PM_INITRD	40
-#define PM_PAYLOAD	70
 #define PM_MMU		100
 #define PM_INFLATE_END	900
 static uint64_t infl_base, infl_total;
@@ -180,9 +187,6 @@ const char *loader_boot_payload(uintptr_t rd_start, uintptr_t rd_end, int verify
 	const struct payload *p = (const struct payload *)rd_start;
 	if (rd_end < rd_start + 8 || !magic_ok(p->magic))
 		return "no SWEETXNU payload";
-	/* A real payload: switch to the branded boot screen (con_* output becomes its log window). */
-	bootui_init();
-	bootui_progress(PM_INITRD, "INITRD FOUND");
 	con_hex2("INITRD", "lo=", rd_start, "hi=", rd_end);
 	if (verify) {
 		const char *bad = loader_check(rd_start, rd_end);
@@ -197,7 +201,6 @@ const char *loader_boot_payload(uintptr_t rd_start, uintptr_t rd_end, int verify
 	con_hex2("PHYS", "base=", p->phys_base, "size=", p->mem_size);
 	con_hex("VIRT", p->virt_base);
 	con_hex("ENTRY", p->entry_va);
-	bootui_progress(PM_PAYLOAD, "PAYLOAD OK");
 
 	/* The payload must not overlap where the kernel goes. */
 	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
@@ -215,6 +218,9 @@ const char *loader_boot_payload(uintptr_t rd_start, uintptr_t rd_end, int verify
 	int mmu_rc = mmu_enable_ranges(&mi, wb, 2);
 	con_hex2("MMU", "rc=", (uint32_t)mmu_rc, "l3=", (uint32_t)mi.n_l3);
 	wb[2] = (struct mmu_range){ mi.img_lo, mi.img_hi };
+	/* The branded screen, only now: with the MMU off every pixel is a slow Device write and the painting shows. The
+	 * kernel's own memory is cached and still empty, so the picture is composed there first. */
+	bootui_init(!mmu_rc && top_pa - p->phys_base >= TR_ROOM ? (volatile uint32_t *)p->phys_base : 0, ms_now);
 	bootui_progress(PM_MMU, "MMU ON");
 
 	infl_base = 0;
@@ -284,7 +290,6 @@ const char *loader_boot_payload(uintptr_t rd_start, uintptr_t rd_end, int verify
 	bootui_progress(1000, "STARTING IOS");
 	enxerto_charger_handoff();	/* the kernel's bergamotacharger=2 finds the charger registers as ABL left them */
 	con_str("XNU", "jumping (fbcon clears screen)");
-	bootui_handoff();
 
 	/* Clean to memory, MMU and caches off, invalidate, jump (also right when mmu_rc failed). */
 #ifdef BOOT_PAUSE_MS

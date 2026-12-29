@@ -21,6 +21,7 @@
 #define BATT_MS		2000
 #define IDLE_MS		20000
 #define HOLD_MS		2000
+#define OFF_MS		120000		/* no cable and no key for this long: switch the phone off, the screen would drain the battery */
 #define BLACK		0xff000000U
 
 static uint64_t ms_now(void)
@@ -62,6 +63,14 @@ int charge_wanted(uintptr_t dtb)
 	if (v) {
 		set_how("bergamota.charge");
 		return *v == '1';
+	}
+	/* Volume Down held while the phone vendor's logo shows: the same screen as a menu, no cable needed */
+	if (!pmic_init()) {
+		unsigned k = pmic_keys();
+		if (!(k & PMIC_KEY_ERR) && k & PMIC_KEY_VOLDN) {
+			set_how("volume down");
+			return 1;
+		}
 	}
 	v = fdt_cmdline_opt(dtb, "androidboot.mode=");
 	if (v && starts(v, "charger") && (v[7] == ' ' || v[7] == 0)) {
@@ -160,6 +169,31 @@ static enum charge_link link_now(void)
 	       st == USB_ST_CONFIGURED && batt.usb_present ? CHARGE_LINK_UP : CHARGE_LINK_WAITING;
 }
 
+static uintptr_t g_dtb;
+static int drawn;
+static unsigned drawn_soc;
+static enum charge_state drawn_state;
+
+static void draw_screen(void)
+{
+	charge_ui_redraw(&view);
+	draw_diag();
+}
+
+static void draw_black(void)
+{
+	con_rect(0, 0, FB_W, FB_H, BLACK);
+}
+
+/* The whole screen in one go; the small texts alone are quick enough to draw in place. */
+static void redraw(void)
+{
+	bergamota_compose(g_dtb, draw_screen);
+	drawn = 1;
+	drawn_soc = view.soc;
+	drawn_state = view.state;
+}
+
 static void refresh(void)
 {
 	pmic_read_batt(&batt);
@@ -167,6 +201,10 @@ static void refresh(void)
 	view.cpu_dc_valid = cpu_temp(&view.cpu_dc);
 	view.link = link_now();
 	if (screen_on || !pixel_blank) {
+		if (!drawn || view.soc != drawn_soc || view.state != drawn_state) {
+			redraw();
+			return;
+		}
 		charge_ui_update(&view);
 		draw_diag();
 	}
@@ -216,7 +254,7 @@ static void blank(void)
 		}
 	}
 	if (!have_wled) {
-		con_rect(0, 0, FB_W, FB_H, BLACK);
+		bergamota_compose(g_dtb, draw_black);
 		pixel_blank = 1;
 	}
 	screen_on = 0;
@@ -225,10 +263,8 @@ static void blank(void)
 static void wake(void)
 {
 	if (pixel_blank) {
-		charge_ui_init();
 		pixel_blank = 0;
-		charge_ui_update(&view);
-		draw_diag();
+		redraw();
 	} else if (have_wled && pmic_wled_set(wled_on)) {
 		have_wled = 0;
 	}
@@ -257,15 +293,15 @@ static void enter_fastboot(uintptr_t dtb)
 	charge_ui_notice("Starting fastboot...", TEXT);
 	usb_power_up();
 	why = bergamota_fastboot(dtb, 0);	/* returns only when it could not start / ended */
-	charge_ui_init();
-	charge_ui_update(&view);
+	redraw();
 	fastboot_failed(why);
 }
 
 /* ---- main loop ---- */
 
-static uint64_t last_poll, last_batt, last_input, pw_t0;
+static uint64_t last_poll, last_batt, last_input, last_cable, pw_t0;
 static unsigned raw_prev, stable, pw, vd;
+static unsigned held = PMIC_KEY_POWER | PMIC_KEY_VOLDN;	/* down since before this screen: not a press until released */
 static int pw_woke, keys_ok, key_errs, no_keys_told;
 
 /* One pass, at most every POLL_MS and without waiting: USB is served between two calls (bergamota.h). */
@@ -291,6 +327,8 @@ static int charge_step(int op)
 			charge_ui_notice("keys unavailable: hold Power 10 s to restart", FBUI_ERR_COLOR);
 		}
 	} else {
+		held &= raw;
+		raw &= ~held;
 		key_errs = 0;
 		keys_ok = 1;
 		stable = raw == raw_prev ? stable + 1 : 0;
@@ -336,6 +374,12 @@ static int charge_step(int op)
 	}
 	if (screen_on && keys_ok && t - last_input >= IDLE_MS)
 		blank();
+	if (!batt.valid || batt.usb_present || link_now() == CHARGE_LINK_UP)
+		last_cable = t;
+	if (t - last_cable >= OFF_MS && t - last_input >= OFF_MS) {
+		bergamota_power_off();
+		last_cable = t;		/* refused: try again later */
+	}
 	return BG_STAY;
 }
 
@@ -348,9 +392,9 @@ void charge_run(uintptr_t dtb)
 	pmic_rc = pmic_init();
 	backlight_init();
 	con_window(0, -1);	/* the USB log is recorded, not drawn over the charging screen */
-	charge_ui_init();
+	g_dtb = dtb;
 	refresh();
-	last_batt = last_input = ms_now();
+	last_batt = last_input = last_cable = ms_now();
 
 	/* fastboot behind this screen: a laptop on the cable finds the phone without a key press or a re-plug */
 	usb_power_up();

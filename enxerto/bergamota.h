@@ -16,3 +16,10 @@ int bergamota_wanted(uintptr_t dtb);
 enum { BG_POLL, BG_LEAVE };		/* step argument */
 enum { BG_STAY, BG_QUIT, BG_FASTBOOT };	/* step result */
 const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op));
+
+/*
+ * Run draw() (a whole screen) in cached memory and move the screen to the result (trans.h, < 0.5 s). With the MMU off every pixel is a slow
+ * Device write and the painting shows. Draws straight to the screen when the MMU is on already or no memory is free.
+ */
+void bergamota_power_off(void);
+void bergamota_compose(uintptr_t dtb, void (*draw)(void));

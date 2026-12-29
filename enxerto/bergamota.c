@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include "board.h"
 #include "bergamota.h"
+#include "trans.h"
 #include "bootui.h"
 #include "cache.h"
 #include "charger.h"
@@ -42,6 +43,7 @@
  */
 #define DL_BASE		0xb8000000UL
 #define DL_SIZE		0x40000000UL	/* 1 GiB */
+#define COMPOSE_SIZE	0x00b00000UL		/* bergamota_compose, before the storage scratch area */
 #define DL_MIN		0x04000000UL	/* refuse to run with less than 64 MiB */
 
 #define RESTART_BOOTLOADER	0x77665500U
@@ -148,6 +150,12 @@ static uint64_t smc(uint64_t fn)
 }
 
 /* As the kernel (patch 0137): PON reboot reason, IMEM restart reason, PS_HOLD, then PSCI SYSTEM_RESET as the fallback. */
+/* The secure firmware switches the PMIC off (as the kernel's shutdown does on this phone). Returns only if refused. */
+void bergamota_power_off(void)
+{
+	smc(0x84000008);	/* PSCI SYSTEM_OFF */
+}
+
 static void __attribute__((noreturn)) hw_reset(uint32_t reason)
 {
 	usb_dwc3_stop();
@@ -172,6 +180,19 @@ static uint64_t buf_base, buf_size;
 static int (*bg_step)(int op);	/* another screen is up (set at run time: no ABS64 relocation) */
 static int bg_quit;
 
+static uintptr_t g_dtb;
+
+static void draw_fastboot(void)
+{
+	fbui_init(entry_why);
+}
+
+static void draw_starting(void)
+{
+	fbui_init(entry_why);
+	fbui_status("STARTING", "", FBUI_NOBAR, LABEL);
+}
+
 /* The fastboot screen takes over from the screen we were serving behind. */
 static void bg_leave(void)
 {
@@ -181,7 +202,7 @@ static void bg_leave(void)
 		return;
 	bg_step = 0;
 	step(BG_LEAVE);
-	fbui_init(entry_why);
+	bergamota_compose(g_dtb, draw_fastboot);
 }
 
 /* no lookup table of string pointers (ABS64 relocations): keep this a real switch */
@@ -341,6 +362,9 @@ static void ui_update(void)
 		if (pm > 1000)
 			pm = 1000;
 		sb_str(&bt, op_title(fb->op_kind));
+		if (fb->op_kind == FB_OP_FLASH && fb->label[0]) {
+			sb_str(&bt, fb->label); sb_str(&bt, " -> ");
+		}
 		upper(&bt, fb->op_name);
 		sb_str(&bt, " "); sb_u(&bt, pm / 10); sb_str(&bt, "%");
 		sb_mib(&bd, done); sb_str(&bd, " / "); sb_mib(&bd, total); sb_str(&bd, " MiB  ");
@@ -352,14 +376,19 @@ static void ui_update(void)
 		fg = TEXT;
 	} else if (fb && fb->dl_want) {
 		unsigned pm = (unsigned)(fb->dl_got * 1000 / fb->dl_want);
-		sb_str(&bt, "RECEIVING "); sb_u(&bt, pm / 10); sb_str(&bt, "%");
+		sb_str(&bt, "RECEIVING ");
+		if (fb->label[0]) {
+			sb_str(&bt, fb->label); sb_str(&bt, " ");
+		}
+		sb_u(&bt, pm / 10); sb_str(&bt, "%");
 		sb_str(&bd, "("); sb_mib(&bd, fb->dl_got); sb_str(&bd, " / "); sb_mib(&bd, fb->dl_want); sb_str(&bd, " MiB)  ");
 		sb_rate(&bd, fb->dl_got, now - dl_t0_ms);
 		permille = (int)pm;
 		fg = TEXT;
 	} else if (st == USB_ST_CONFIGURED) {
 		if (fb && fb->dl_len) {
-			sb_str(&bt, "READY");
+			sb_str(&bt, "READY ");
+			sb_str(&bt, fb->label);
 			sb_str(&bd, "image in memory: "); sb_mib(&bd, fb->dl_len); sb_str(&bd, " MiB");
 			permille = 1000;
 		} else {
@@ -374,7 +403,7 @@ static void ui_update(void)
 		sb_str(&bt, "CONNECTING");
 		sb_str(&bd, "USB host found");
 	} else {
-		sb_str(&bt, "CONNECT TO YOUR MAC");
+		sb_str(&bt, "CONNECT TO YOUR LAPTOP");
 		sb_str(&bd, "plug in the USB cable");
 	}
 	fbui_status(text, detail, permille, fg);
@@ -491,7 +520,7 @@ static void __attribute__((noreturn)) boot_failed(const char *why)
 		bootui_fail(why);
 		delay_ms(8000);
 	}
-	fbui_init(entry_why);
+	bergamota_compose(g_dtb, draw_fastboot);
 	fbui_error(why, "back to ABL fastboot in 20 s");
 	delay_ms(20000);
 	hw_reset(RESTART_BOOTLOADER);
@@ -527,7 +556,7 @@ static void p_reboot(void *ctx, int mode)
 
 static struct stor g_stor;
 static int stor_up;
-static uint64_t scratch_base;
+static uint64_t scratch_base, compose_base;
 static int win_depth;
 static struct mmu_range win_r[3];
 static uint64_t last_info_ms;
@@ -686,7 +715,11 @@ static const char *p_flash_end(void *ctx, const char *name, int ok)
 		struct sb b = { line, 0, sizeof line };
 		uint64_t ms = ms_now() - fl_t0_ms;
 		line[0] = 0;
-		sb_str(&b, "wrote "); sb_str(&b, name); sb_str(&b, " ");
+		sb_str(&b, "wrote ");
+		if (fb->label[0]) {
+			sb_str(&b, fb->label); sb_str(&b, " -> ");
+		}
+		sb_str(&b, name); sb_str(&b, " ");
 		sb_mib(&b, fb->op_done); sb_str(&b, " MiB ");
 		sb_rate(&b, fb->op_done, ms ? ms : 1);
 		if (g_stor.verify)
@@ -830,11 +863,78 @@ static const char *pick_buffer(uintptr_t dtb)
 		return "no free download buffer";
 	buf_base = base;
 	buf_size = (end - base) & ~0xfffffUL;	/* whole MiB */
-	if (buf_size < DL_MIN + STOR_SCRATCH)
+	if (buf_size < DL_MIN + COMPOSE_SIZE + STOR_SCRATCH)
 		return "no free download buffer";
-	buf_size -= STOR_SCRATCH;		/* the last 4 MiB are the storage scratch area, not part of the download */
-	scratch_base = buf_base + buf_size;
+	buf_size -= COMPOSE_SIZE + STOR_SCRATCH;	/* not part of the download: the last 4 MiB are the storage scratch area */
+	compose_base = buf_base + buf_size;
+	scratch_base = compose_base + COMPOSE_SIZE;
 	return 0;
+}
+
+_Static_assert(TR_ROOM <= COMPOSE_SIZE, "transition memory");
+
+static struct tr_stat draw_st;
+static uint32_t draw_n, draw_wr, draw_rd;
+
+/* getvar bergamota-draw: the last screen change */
+static void pl_draw(void *ctx, char *out, unsigned cap)
+{
+	struct sb b = { out, 0, cap };
+	(void)ctx;
+	sb_str(&b, "n"); sb_u(&b, draw_n);
+	sb_str(&b, " ms"); sb_u(&b, draw_st.ms);
+	sb_str(&b, " frame"); sb_u(&b, draw_st.frames);
+	sb_str(&b, " kerja"); sb_u(&b, draw_st.work);
+	sb_str(&b, " w"); sb_u(&b, draw_wr);
+	sb_str(&b, " r"); sb_u(&b, draw_rd);
+}
+
+/* USB may be running: its rings and buffers in the image are neither read nor written in here, so no line of them gets dirty. */
+void bergamota_compose(uintptr_t dtb, void (*draw)(void))
+{
+	struct mmu_range r[3];
+	struct mmu_info mi;
+	volatile uint32_t *fb = con_fb;
+
+	/* on already (storage window, failed loader): writes are fast, and enabling it again would drop dirty lines */
+	if (rsr("sctlr_el1") & 1 || pick_buffer(dtb)) {
+		draw();
+		return;
+	}
+	r[1] = (struct mmu_range){ compose_base, compose_base + COMPOSE_SIZE };
+	if (mmu_enable_ranges(&mi, &r[1], 1)) {
+		draw();
+		return;
+	}
+	r[0] = (struct mmu_range){ mi.img_lo, mi.img_hi };
+	r[2] = r[0];
+	con_fb = (volatile uint32_t *)compose_base;
+	draw();
+	con_fb = fb;
+	struct tr_stat st = trans_show(fb, (const uint32_t *)compose_base, (struct tr_work *)(compose_base + TR_BYTES), ms_now);
+	uint32_t wr = 0, rd = 0;
+#ifdef TR_BENCH
+	{
+		const volatile uint64_t *s = (const volatile uint64_t *)compose_base;
+		volatile uint64_t *d = (volatile uint64_t *)fb;
+		uint64_t a = rsr("cntpct_el0"), sum = 0;
+		for (unsigned i = 0; i < FB_STRIDE * FB_H / 8; i++)
+			d[i] = s[i];
+		__asm__ volatile("dsb sy; isb");
+		uint64_t b = rsr("cntpct_el0");
+		for (unsigned i = 0; i < FB_STRIDE * FB_H / 8; i++)
+			sum += d[i];
+		__asm__ volatile("isb" : : "r"(sum));
+		uint64_t c = rsr("cntpct_el0"), f = rsr("cntfrq_el0") / 1000000;
+		wr = (uint32_t)((b - a) / f);
+		rd = (uint32_t)((c - b) / f);
+	}
+#endif
+	mmu_off_ret(r);
+	draw_st = st;		/* only now: nothing of the image gets dirty while the caches are on */
+	draw_n++;
+	draw_wr = wr;
+	draw_rd = rd;
 }
 
 const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op))
@@ -842,13 +942,13 @@ const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op))
 	static struct fb fb;
 	static struct fb_transport tr;
 	static struct fb_platform pl;
+	g_dtb = dtb;
 	bg_quit = 0;
 	bg_step = step;
 	if (step) {
 		set_entry("charging");
 	} else {
-		fbui_init(entry_why);
-		fbui_status("STARTING", "", FBUI_NOBAR, LABEL);
+		bergamota_compose(dtb, draw_starting);
 	}
 	con_str("ENXERTO", "Bergamota fastboot " BOARD_NAME);
 	const char *why = pick_buffer(dtb);
@@ -891,6 +991,7 @@ const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op))
 	pl.gpt_info = p_gpt_info;
 	pl.usb_speed = p_usb_speed;
 	pl.charger = p_charger;
+	pl.draw = pl_draw;
 	fb_init(&fb, &tr, &pl);
 	g_fb = &fb;
 	ui_last_ms = ms_now();

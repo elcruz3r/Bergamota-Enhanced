@@ -4,6 +4,7 @@
  */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "msos.h"
 #include "bootui.h"
@@ -12,7 +13,13 @@
 #include "charge.h"
 #include "artdraw.h"
 
-static uint32_t host_fb[FB_H * FB_STRIDE / 4];
+static uint32_t host_fb[FB_H * FB_STRIDE / 4], host_back[2 * 0xa00000 / 4], host_two[FB_H * FB_STRIDE / 4];
+
+static uint64_t host_ms(void)
+{
+	static uint64_t t;
+	return t += 8;
+}
 
 static void dump(const char *path)
 {
@@ -51,7 +58,7 @@ int main(void)
 	dump("out/host.ppm");
 
 	/* Boot screen as loader.c drives it (same strings, stages and log lines). */
-	bootui_init();
+	bootui_init(host_back, host_ms);
 	bootui_progress(40, "INITRD FOUND");
 	con_hex2("INITRD", "lo=", 0x85400000, "hi=", 0x86100000);
 	dump("out/preview/boot-0-initrd.ppm");
@@ -74,15 +81,57 @@ int main(void)
 	con_hex("JUMP", 0x80f14c28ULL);
 	con_str("XNU", "jumping (fbcon clears screen)");
 	dump("out/preview/boot-2-jump.ppm");
-	bootui_handoff();
-	dump("out/preview/boot-2b-handoff.ppm");
+	/* the kernel's part: many small steps must end in the same picture as one big one, everything else untouched */
+	{
+		int w = art_image_w(ART_NUM_18), x = (FB_W - w) / 2, y = FB_H - art_portrait_h(1000) - 150, b = y + art_image_h(ART_NUM_18);
+		memcpy(host_two, host_fb, sizeof host_two);
+		{	/* what the kernel does: scan in slices, fill along the curve */
+			static uint32_t host_k[FB_H * FB_STRIDE / 4];
+			static uint8_t mask[1100 * 600];
+			unsigned n = 0, was = NF_BOOT;
+			memcpy(host_k, host_fb, sizeof host_k);
+			for (int row = y; row < b; row += 20)
+				n += nf_scan(host_k, FB_W, x, x + w, y, b, row, row + 20 < b ? row + 20 : b, mask);
+			assert(n > 100000 && nf_curve(0) == NF_BOOT && nf_curve(27999) <= 950 && nf_curve(28000) == 950 && nf_curve(~0U / 1000) == 1000);
+			for (unsigned ms = 0; ms <= 41000; ms += 17) {
+				unsigned p = nf_curve(ms);
+				assert(p >= was);
+				if (p >= was + 2 || (p == 1000 && was < 1000)) {
+					nf_fill_mask(host_k, FB_W, x, x + w, y, b, mask, was, p);
+					was = p;
+				}
+			}
+			assert(was == 1000);
+			nf_fill(host_fb, FB_W, x, x + w, y, b, NF_BOOT, 1000);
+			assert(!memcmp(host_k, host_fb, sizeof host_k));
+			memcpy(host_fb, host_two, sizeof host_fb);
+			printf("kernel fill = one fill; %u solid pixels, x %d..%d y %d..%d\n", n, x, x + w, y, b);
+		}
+		for (unsigned p = 101, was = 100; p <= 1000; was = p, p += 1) {
+			nf_fill(host_fb, FB_W, x, x + w, y, b, was, p);
+			if (p == 300 || p == 550 || p == 800) {
+				char path[64];
+				snprintf(path, sizeof path, "out/preview/boot-3-kernel-%u.ppm", p);
+				dump(path);
+			}
+		}
+		nf_fill(host_two, FB_W, x, x + w, y, b, 100, 1000);
+		assert(!memcmp(host_two, host_fb, sizeof host_two));
+		unsigned dim = 0, lime = 0;
+		for (int i = 0; i < FB_W * FB_H; i++) {
+			dim += host_fb[i] == NF_DIM;
+			lime += host_fb[i] == NF_LIME;
+		}
+		assert(!dim && lime > 100000);
+		dump("out/preview/boot-4-full.ppm");
+	}
 
 	/* Failure on the boot screen, then the text fallback / panic screens. */
-	bootui_init();
+	bootui_init(host_back, host_ms);
 	bootui_progress(100, "MMU ON");
 	con_hex2("INFLATE", "rc=", (uint32_t)-3, "got=", 0x1234);
 	bootui_fail("inflate failed");
-	dump("out/preview/boot-3-fail.ppm");
+	dump("out/preview/boot-5-fail.ppm");
 
 	con_clear(BG_PANIC);
 	con_str("PANIC", "sync exception");
@@ -91,7 +140,7 @@ int main(void)
 
 	/* Bergamota fastboot screen states (bergamota.c derives the same strings from USB/protocol state). */
 	fbui_init("no payload");
-	fbui_status("CONNECT TO YOUR MAC", "plug in the USB cable", FBUI_NOBAR, FBUI_OK_COLOR);
+	fbui_status("CONNECT TO YOUR LAPTOP", "plug in the USB cable", FBUI_NOBAR, FBUI_OK_COLOR);
 	dump("out/preview/fastboot-0-connect.ppm");
 	fbui_diag("usb no host  ev 00000012 rst 00000001 setup 00000000 last 00000000",
 		  "dwc3 id 5533330a dsts 00000000 gctl 00000000/00004000 qusb 00000000 pll 00000000 smmu 00000000/00000000",
@@ -100,10 +149,14 @@ int main(void)
 	fbui_diag(0, 0, 0);
 	fbui_status("CONNECTED", "waiting for fastboot commands", FBUI_NOBAR, TEXT);
 	dump("out/preview/fastboot-2-connected.ppm");
-	fbui_status("RECEIVING 0%", "(0.0 / 17.0 MiB)", 0, TEXT);
-	fbui_status("RECEIVING 34%", "(5.8 / 17.0 MiB)", 340, TEXT);
+	fbui_status("RECEIVING v45 0%", "(0.0 / 17.0 MiB)", 0, TEXT);
+	fbui_status("RECEIVING v45 34%", "(5.8 / 17.0 MiB)", 340, TEXT);
 	dump("out/preview/fastboot-3-receiving.ppm");
-	fbui_status("READY", "image in memory: 17.0 MiB", 1000, TEXT);
+	fbui_status("FLASHING v45 -> BOOT 61%", "10.4 / 17.0 MiB  42.0 MB/s  total 10.4 MiB written", 610, TEXT);
+	dump("out/preview/fastboot-3b-flashing.ppm");
+	fbui_status("READY", "wrote v45 -> boot 17.0 MiB 42.0 MB/s", FBUI_NOBAR, TEXT);
+	dump("out/preview/fastboot-3c-done.ppm");
+	fbui_status("READY v45", "image in memory: 17.0 MiB", 1000, TEXT);
 	dump("out/preview/fastboot-4-ready.ppm");
 	fbui_status("BOOTING PAYLOAD", "stopping USB, handing over", 1000, TEXT);
 	dump("out/preview/fastboot-5-booting.ppm");
@@ -156,6 +209,12 @@ int main(void)
 		v.dc_valid = 1;
 		charge_ui_update(&v);
 		charge_ui_notice("fastboot stopped: USB clocks off", 0xffff6a5aU);
+		memcpy(host_two, host_fb, sizeof host_two);
+		memset(host_fb, 0x55, sizeof host_fb);
+		charge_ui_redraw(&v);	/* the same picture from nothing */
+		for (int i = 0; i < FB_W * FB_H; i++)	/* rounded corners blend twice when a card is redrawn in place */
+			for (int s = 0; s < 24; s += 8)
+				assert(abs((int)(host_two[i] >> s & 255) - (int)(host_fb[i] >> s & 255)) <= 8);
 		dump("out/preview/charge-63-notice.ppm");
 	}
 
@@ -167,9 +226,9 @@ int main(void)
 		bootui_scene((FB_W - 1000) / 2, 1000, (FB_W - art_image_w(num)) / 2, 150, num);
 		dump("out/preview/splash-poweron.ppm");
 		art_ground(0, 0, FB_W, FB_H);
-		art_image(num, (FB_W - art_image_w(num)) / 2, STAGE_NUM_Y, ID_WHITE);
+		art_image(num, (FB_W - art_image_w(num)) / 2, STAGE_NUM_Y, ID_LIME);
 		art_stage_front(STAGE_PORTRAIT_W, 0, FB_H);
-		art_pill(FB_W / 2, STAGE_PILL_Y, ID_INK, ID_PAPER, "BOOTLOADER");
+		art_pill(FB_W / 2, STAGE_PILL_Y, STAGE_TRACK, ID_PAPER, "BOOTLOADER");
 		art_text(ART_MONO30, 96, STAGE_PANEL_Y + 40, ID_PAPER, "QUALCOMM ABL FASTBOOT");
 		art_text(ART_MONO22, 96, STAGE_PANEL_Y + 94, ID_LIME, "stock bootloader: Bergamota boots Enxerto from here");
 		art_text(ART_MONO22, 96, STAGE_PANEL_Y + 130, STAGE_MUTED, "fastboot boot bergamota-fastboot.img");

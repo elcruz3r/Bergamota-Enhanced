@@ -37,6 +37,8 @@ struct charge_view {
 
 /* Full redraw of the static parts; forgets everything cached. */
 void charge_ui_init(void);
+/* init + update, keeping the notice: the whole screen for bergamota_compose */
+void charge_ui_redraw(const struct charge_view *v);
 /* The static charging picture for the logo partition (tools/mksplash.py, slot 2). */
 void charge_ui_splash(void);
 /* Redraw whatever differs from the last call. */

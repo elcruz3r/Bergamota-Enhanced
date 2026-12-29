@@ -95,6 +95,7 @@ static void fb_drop_session(struct fb *fb)
 {
 	fb->dl_len = fb->dl_want = fb->dl_got = fb->staged_len = 0;
 	fb->op_kind = FB_OP_NONE;
+	fb->label[0] = 0;
 	fb->n_links++;
 }
 
@@ -102,7 +103,7 @@ static void fb_drop_session(struct fb *fb)
  * Variable table as code: a static array of string pointers would need absolute
  * relocations, and the shim image runs wherever ABL put it (build.sh rejects ABS64).
  */
-#define FB_NVARS 15
+#define FB_NVARS 16
 #define FB_VBUF 48	/* value buffer of fb_getvar */
 
 static const char *fb_var(struct fb *fb, unsigned i, const char **name, char *buf)
@@ -134,6 +135,12 @@ static const char *fb_var(struct fb *fb, unsigned i, const char **name, char *bu
 			return "unavailable";
 		fb->p->charger(fb->p->ctx, i == 14, buf, FB_VBUF);
 		return buf[0] ? buf : "unavailable";
+	case 15:
+		*name = "bergamota-draw";
+		if (!fb->p->draw)
+			return "unavailable";
+		fb->p->draw(fb->p->ctx, buf, FB_VBUF);
+		return buf;
 	}
 	return 0;
 }
@@ -591,10 +598,28 @@ static int fb_upload(struct fb *fb)
 	return 0;
 }
 
+/* Letters, digits, '.', '_' and '-' only: it goes on the screen. Empty clears it. */
+static int fb_label_ok(const char *s)
+{
+	unsigned n = 0;
+	for (; s[n]; n++) {
+		char c = s[n];
+		if (n >= sizeof ((struct fb *)0)->label - 1 ||
+		    !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '_' || c == '-'))
+			return 0;
+	}
+	return 1;
+}
+
 static void fb_oem(struct fb *fb, const char *a)
 {
 	if (fb_starts(a, "hash:")) {
 		fb_oem_hash(fb, a + 5);
+	} else if (fb_starts(a, "label:")) {
+		int ok = fb_label_ok(a + 6);
+		if (ok)
+			fb_copy(fb->label, a + 6, sizeof fb->label);
+		fb_resp(fb, ok ? "OKAY" : "FAIL", ok ? "" : "label: at most 15 of a-z 0-9 . _ -");
 	} else if (fb_starts(a, "verify:")) {
 		int on = a[7] == '1' || fb_eq(a + 7, "on");
 		fb->verify = on;
@@ -682,6 +707,7 @@ enum fb_result fb_run(struct fb *fb)
 			return FB_R_REBOOT_BL;
 		} else if (fb_starts(cmd, "flash:")) {
 			fb_flash(fb, cmd + 6);
+			fb->label[0] = 0;	/* never names the next image */
 		} else if (fb_starts(cmd, "erase:")) {
 			fb_erase(fb, cmd + 6);
 		} else if (fb_starts(cmd, "oem ")) {

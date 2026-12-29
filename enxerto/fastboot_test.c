@@ -1216,6 +1216,26 @@ static void test_flash_protocol(void)
 	      && resp_is(3, "OKAY") && resp_starts(4, "FAIL") && resp_starts(5, "FAIL"));
 	CHECK(total_writes() == 0 && win_on == win_off && win_on >= 1);
 
+	/* ---- oem label: names the image on the screen, for one flash ---- */
+	setup_storage(0, 0);
+	reset_fake();
+	cmd("oem label:v45"); cmd("oem label:a b"); cmd("oem label:0123456789abcdef"); cmd("oem label:v4%"); cmd("download:00000008"); data("SWEETXNU", 8);
+	fb = run_session(&r);
+	CHECK(resp_is(0, "OKAY") && resp_starts(1, "FAILlabel") && resp_starts(2, "FAILlabel") && resp_starts(3, "FAILlabel"));
+	CHECK(!strcmp(fb.label, "v45") && fb.dl_len == 8);
+	reset_fake();
+	cmd("oem label:0123456789abcde"); cmd("oem label:");
+	fb = run_session(&r);
+	CHECK(resp_is(0, "OKAY") && resp_is(1, "OKAY") && !fb.label[0]);
+	reset_fake();
+	cmd("oem label:v45"); link_lost();
+	fb = run_session(&r);
+	CHECK(!fb.label[0]);
+	reset_fake();
+	cmd("oem label:v45"); cmd("download:00000008"); data("SWEETXNU", 8); cmd("flash:modem");
+	fb = run_session(&r);
+	CHECK(resp_starts(n_resp - 1, "FAIL") && !fb.label[0] && total_writes() == 0);
+
 	/* ---- oem gpt / unknown oem ---- */
 	setup_storage(0, 0);
 	reset_fake();
