@@ -29,7 +29,7 @@ The Poco F1 boots the **unmodified iOS 18.7.8 userland of the iPhone XR** (`iPho
 | --- | --- | --- | --- |
 | 🍋 | **Bergamota** | The macOS control plane. It shows phone status and the live kernel log, builds boot images, and runs the boot and flash queue. A second-screen Control Plane view also handles sideloading and media upload. | [`apps/Bergamota`](apps/Bergamota) |
 | 🌿 | **Enxerto** | The bootloader ("graft"). Qualcomm ABL starts it from the `boot` partition. It inflates the kernel with the MMU on, hands it a device tree and boots it. It also has its own fastboot and an off-mode charging screen with battery and CPU temperature, which a PC can reach over fastboot without pressing buttons. | [`enxerto/`](enxerto) |
-| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus the patches for the Snapdragon 845 hardware, and one for USB on Windows. It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
+| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus the patches for the Snapdragon 845 hardware, and this copy's own from 1158 on (USB on Windows, storage size, video, brightness, vibration, GPU recovery). It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
 | 🏴 | **Renegade** | The patcher. It rewrites every arm64e Mach-O and the whole dyld shared cache so they run on a CPU without pointer authentication. It then builds the flashable iOS root image. | [`tools/renegade`](tools/renegade) |
 
 > [!WARNING]
@@ -46,31 +46,35 @@ Qualcomm ABL (stock, unlocked)
 ```
 
 <p align="center">
-  <img src="docs/assets/enxerto-boot.png" width="216" alt="Enxerto boot screen">&nbsp;&nbsp;
-  <img src="docs/assets/enxerto-fastboot.png" width="216" alt="Bergamota fastboot">&nbsp;&nbsp;
-  <img src="docs/assets/enxerto-charge-cards.png" width="216" alt="Off-mode charging with temperature and fastboot cards">
+  <img src="docs/assets/enxerto-dark-boot.png" width="200" alt="Dark boot screen, the 18 fills up while iOS starts">&nbsp;
+  <img src="docs/assets/enxerto-dark-fastboot.png" width="200" alt="Bergamota fastboot, dark">&nbsp;
+  <img src="docs/assets/enxerto-dark-charge.png" width="200" alt="Off-mode charging with temperature and fastboot cards, dark">&nbsp;
+  <img src="docs/assets/enxerto-transition.gif" width="200" alt="Halftone transition between the screens">
 </p>
-<p align="center"><sub>Enxerto's screens, rendered by its host test: boot, Bergamota fastboot, and this copy's charging screen. The battery temperature turns red when it is hot, and the FASTBOOT card shows whether a PC is connected.</sub></p>
+<p align="center"><sub>This copy's dark screens, rendered by Enxerto's host test: boot (the 18 fills until iOS draws, then fades into the lock screen), fastboot, charging, and the halftone transition between them.</sub></p>
 
 ## Status
 
-State of this copy on one Poco F1, December 2026:
+State of this copy on **one** Poco F1, 29 December 2026:
+
+> [!CAUTION]
+> **The iOS volume of the test phone was damaged on 29 December 2026.** After a restart `/Applications` could not be read and no app opened: parts of the HFS+ catalog never reached the storage. The cause is not known; it may be the storage driver, a restart or a crash. The volume has no journal. Assume that anything you store in this iOS can be lost. Details: [docs/ENHANCED.md](docs/ENHANCED.md#known-problems).
 
 | Area | State |
 | --- | --- |
-| iOS | 18.7.8 (22H352) to **SpringBoard and the home screen**. Settings opens; Notes, Messages, FaceTime, App Store and TV stay on a blank screen, and Safari crashes |
-| CPU | All 8 cores (4× A55 + 4× A75). Instead of pointer authentication, the code is rewritten by Renegade |
-| Display | 1080×2246 panel, iOS renders at @3x; page flipping on the MDP |
-| GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): backboardd and SpringBoard. Swiping the home screen: about 28 to 44 fps, against about 8 fps with CPU rendering |
-| Touch / buttons | Novatek NT36672A (bit-banged I²C), power and volume keys over SPMI |
+| iOS | 18.7.8 (22H352) to the home screen. Settings, Notes, Messages, FaceTime, App Store, TV, Music, Photos, Mail, Calendar and Safari open |
+| Boot screens | Dark theme, halftone transitions, fade into the lock screen; off-mode charging screen with battery and CPU temperature |
+| CPU | 5 of the 8 cores in use (1× A55, 4× A75), L3 and memory clocks raised. Instead of pointer authentication, the code is rewritten by Renegade |
+| Display | 1080×2246, iOS renders at @3x. Brightness slider works; the panel and backlight are really off at sleep |
+| GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): system UI, Settings icons, wallpaper gallery. Rare hangs, and a small memory leak |
+| Wi-Fi | Works, connects about 90 seconds after boot |
+| Touch / buttons | Touch starts 45 seconds after the kernel, so the first lock screen may not react yet; power and volume keys work |
+| Vibration | Works |
+| Video | H.264 on the CPU, multi-threaded; no hardware decoder yet |
+| Motion, light, proximity, compass | Deliver data in test boots only, not in the normal boot |
 | USB | CDC-ECM Ethernet, **also recognised by Windows**: SSH at `root@192.168.7.2`, live kernel log on UDP 5140 |
-| Battery | Real fuel gauge and charger state. The off-mode charging screen shows battery and CPU temperature |
-| Heat | Reached 50 °C before `linkd` and `siriactionsd` were turned off, and still gets warm: 44 to 47 °C after a few minutes of testing |
-| Kernel | Heartwood on **xnu-11215.81.4** |
-| Not enabled here | Wi-Fi: the driver is in the kernel and worked for the original project, but it is untested in this copy |
-| Not working | Cellular, Bluetooth, SEP / Face ID. Audio, camera and sensors are untested here |
-
-The changes and their known problems are listed in [docs/ENHANCED.md](docs/ENHANCED.md).
+| Battery / heat | Real fuel gauge and charger state. Gets warm: 47 °C under load |
+| **Not working** | Sound, microphone, camera, Bluetooth, phone calls and mobile data, GPS, passcode, screen recording, Files |
 
 ## Getting started
 
@@ -96,7 +100,7 @@ python3 tools/extract-dtb.py backup/boot.img dtb/beryllium --live dtb/beryllium/
 
 Without `--live`, it lists every blob (model, `qcom,msm-id`, `qcom,board-id`) and you choose with `--pick N`. `dtb/` and `backup/` are git-ignored, because they hold your phone's serial and calibration data. Enxerto's `build.sh` reads `dtb/beryllium/dtb`, or takes the path from `DTB=`.
 
-**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have the Windows USB patch (1158):
+**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have this copy's patches (1158 to 1165):
 
 ```sh
 gh workflow run xnu.yml -R YOUR_NAME/Bergamota-Enhanced -r enhanced
