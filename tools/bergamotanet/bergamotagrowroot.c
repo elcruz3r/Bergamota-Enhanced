@@ -3,10 +3,12 @@
  * the HFSIOC_RESIZE_VOLUME fsctl (hfs_extendfs in bsd/bergamota_hfs). Dry run unless --apply.
  * The block device reports the WHOLE partition, but its last blocks hold the persistent console log ring (patch 0047,
  * 4 MiB + header) and the UFS self-test area before it: the volume must end before them, so the target is capped at
- * USERDATA_MIB - RESERVE_MIB (Poco F1 userdata: 54791 MiB, kernel line "BERGAMOTA UFS: "userdata" ... 54791 MiB").
+ * partition - RESERVE_MIB; the partition size is read from the block device (this copy: 64 and 128 GB phones).
  * Default target = that cap. Back up first; the user confirms before --apply (it rewrites the volume header and bitmap).
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +17,8 @@
 #include <sys/mount.h>
 int fsctl(const char *, unsigned long, void *, unsigned int);   /* libSystem; no iOS SDK header */
 
-#define USERDATA_MIB	54791ull
+#define DKIOCGETBLOCKSIZE	_IOR('d', 24, uint32_t)
+#define DKIOCGETBLOCKCOUNT	_IOR('d', 25, uint64_t)
 #define RESERVE_MIB	64ull	/* log ring (4 MiB + 4 KiB), self-test area, margin */
 #define HFSIOC_RESIZE_VOLUME	_IOW('h', 2, u_int64_t)
 
@@ -24,6 +27,15 @@ main(int argc, char **argv)
 {
 	int apply = argc > 1 && strcmp(argv[1], "--apply") == 0;
 	const char *arg = argc > 1 + apply ? argv[1 + apply] : NULL;
+	uint32_t bs = 0;
+	uint64_t n = 0;
+	int fd = open("/dev/rufsroot0", O_RDONLY);
+	if (fd < 0 || ioctl(fd, DKIOCGETBLOCKSIZE, &bs) != 0 || ioctl(fd, DKIOCGETBLOCKCOUNT, &n) != 0 || (bs * n) >> 30 < 32) {
+		perror("size of /dev/rufsroot0");
+		return 1;
+	}
+	close(fd);
+	uint64_t USERDATA_MIB = (bs * n) >> 20;
 	uint64_t cap = (USERDATA_MIB - RESERVE_MIB) << 20;
 	uint64_t want = arg ? strtoull(arg, NULL, 10) << 20 : cap;
 	struct statfs st;

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """launchd_quiet.py IN OUT [--crimson-springboard]: a same-size copy of the iOS 18.7.8 root's launchd.plist with less background load.
 
-Always: linkd and siriactionsd (App Intents index, Shortcuts) are disabled: they kept the CPU busy and the phone hot for many
-minutes after every boot. Shortcuts, automations and Siri suggestions stop working.
+Always disabled:
+  linkd, siriactionsd              App Intents index, Shortcuts: kept the phone hot after every boot; Shortcuts and Siri suggestions stop working
+  fairplayd.H2                     never starts here, but its callers waited for it forever: Notes and App Store stayed blank
+  webbookmarksd                    the same for Safari's bookmarks
+  spaceattributiond, wifip2pd      quit at once and were started again every 10 seconds; AirDrop's Wi-Fi link stays off
 --crimson-springboard: SpringBoard is started through /usr/local/bin/sblaunch (tools/bergamotanet/sblaunch.c), which must be
 installed first, together with Crimson; without it SpringBoard does not start.
 
@@ -11,7 +14,10 @@ The size does not change, so simg_putfile.py can put OUT into the root image. OU
 import plistlib
 import sys
 
-QUIET = ['/System/Library/LaunchDaemons/com.apple.linkd.plist', '/System/Library/LaunchDaemons/com.apple.siriactionsd.plist']
+# job -> its key with the value true that is turned into Disabled
+QUIET = {'/System/Library/LaunchDaemons/com.apple.%s.plist' % name: key for name, key in (
+    ('linkd', 'EnablePressuredExit'), ('siriactionsd', 'EnablePressuredExit'), ('fairplayd.H2', 'KeepAlive'),
+    ('WebBookmarks.webbookmarksd', 'EnablePressuredExit'), ('spaceattributiond', 'EnablePressuredExit'), ('wifip2pd', 'EnablePressuredExit'))}
 SB_JOB = '/System/Library/LaunchDaemons/com.apple.SpringBoard.plist'
 SB_OLD = b'/System/Library/CoreServices/SpringBoard.app/SpringBoard'
 SB_NEW = b'/usr/local/bin' + b'sblaunch'.rjust(len(SB_OLD) - 14, b'/')     # padded with slashes to the same length
@@ -47,12 +53,12 @@ def patch(src, crimson=False):
                 return p + j * rsz, ref(p + (c + j) * rsz)
         raise KeyError(key)
 
-    # each job has EnablePressuredExit = true: its key reference is pointed at the existing string "Disabled"
+    # the key reference is pointed at the existing string "Disabled"
     disabled = next(i for i in range(n) if text(i) == 'Disabled')
     jobs = get(top, 'LaunchDaemons')[1]
-    for name in QUIET:
-        pos, val = get(get(jobs, name)[1], 'EnablePressuredExit')
-        assert d[off(val)] == 9, 'EnablePressuredExit is not true'
+    for name, key in QUIET.items():
+        pos, val = get(get(jobs, name)[1], key)
+        assert d[off(val)] == 9, key + ' is not true'
         d[pos:pos + rsz] = disabled.to_bytes(rsz, 'big')
     out = bytes(d)
     if crimson:
@@ -61,8 +67,8 @@ def patch(src, crimson=False):
 
     # nothing else may differ
     a, b = plistlib.loads(src), plistlib.loads(out)
-    for name in QUIET:
-        assert a['LaunchDaemons'][name].pop('EnablePressuredExit') is True and 'Disabled' not in a['LaunchDaemons'][name]
+    for name, key in QUIET.items():
+        assert a['LaunchDaemons'][name].pop(key) is True and 'Disabled' not in a['LaunchDaemons'][name]
         assert b['LaunchDaemons'][name].pop('Disabled') is True
     if crimson:
         a['LaunchDaemons'][SB_JOB]['ProgramArguments'] = [SB_NEW.decode()]
