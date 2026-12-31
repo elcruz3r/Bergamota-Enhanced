@@ -51,6 +51,11 @@ not come up since, or was only imitated on a PC.
 | 1178 | Volume and power keys no longer press themselves | in use |
 | 1179 | No panic when the clock is set late, and no wrong byte from the PMIC's clock | in use |
 | 1180 | Rare crashes at address 0 in many apps (libobjc needs an atomic load these cores lack) | in use, not proven |
+| 1181 | iOS gets the battery's measured temperature instead of a fixed 25 C | in use |
+| 1182 | Hot battery: less charging from 42 C, almost none from 48 C, a dimmer screen from 48 C | in use; every step was seen on the phone |
+| 1183 | A modem that crashes right after its start is started once more | in use; tried with a crash made on purpose |
+| 1184 | A finished power request is no longer taken for a timeout (it cost Wi-Fi and Bluetooth until a restart) | in use, not proven |
+| 1185 | Raw reads and writes of `/dev/rufsroot0` are refused; a read stopped the kernel | in use; files still copy correctly, the refusal itself was not tried on the phone |
 
 The patches come from the files the installed kernel was built from. Two parts of that kernel are not here: an unfinished GPS test, which is off, and a
 shorter USB descriptor that 1158 makes unnecessary. The combination published here was compiled file by file, but never linked or started as such.
@@ -78,7 +83,7 @@ Boot-args of the installed image, on top of the usual ones:
 | Faster video colour conversion in Crimson | `gpu/crimson-yuv` | in use; the patch scripts only fit one libcrimson build |
 | Apps with a GPU open much faster (SpringBoard's GPU start 5.8 to 0.4 s, Freeform 2.8 to 0.25 s, Maps 2.4 to 0.08 s) | `gpu/crimson-patches/turnip-startup.py` | in use |
 | Out of GPU memory, or a lost GPU: the program starts again instead of a broken screen | `gpu/crimson-patches/turnip-oom*.py`, `turnip-device-lost.py` | in use, not proven |
-| Real crash reports from `backboardd`; an app closed quickly keeps its GPU | `gpu/crimson-patches/inject-*.py` | in use; tried with Photos |
+| Real crash reports from `backboardd`; an app closed quickly keeps its GPU | `gpu/crimson-patches/inject-*.py` | in use; tried with Photos and Notes |
 | GPU for Maps, Freeform, Photos and its editor, Notes, screenshots, wallpaper blur | see [Apps with a GPU](#apps-with-a-gpu) | in use; home screen swipe went from 44 to 57-60 frames a second |
 | The Auto button in Photos | `gpu/crimson-patches/photos-auto.py` | in use |
 | Sound route to Bluetooth headphones | `tools/bergamotanet/audio-route.sh` (builds HakiOS's plug-in) | in use with AirPods |
@@ -97,13 +102,20 @@ Boot-args of the installed image, on top of the usual ones:
 - **Nothing is protected.** No passcode, no encryption; saved passwords can be read by anyone with the phone.
 - **The battery drains with the screen off**, about 13 % per hour (measured once, 100 to 19 % in about six hours, mostly screen off). That is about 1.6
   to 2 W. The cause is not known. Screen off only turns the light and panel off; the CPU never sleeps deeply.
-- **Wi-Fi is sometimes missing after a start** (2 of 34 starts): the modem's firmware crashes while it starts and is not tried again. Restarting the
-  phone helped. What triggers it is not known.
+- **Wi-Fi was sometimes missing after a start**, in 3 of roughly 40. Two causes were found: the modem's firmware crashed while it started (now started
+  once more, 1183), and a finished power request was taken for a timeout (1184). Too few starts have passed since to say that it is gone. If Wi-Fi is
+  missing, restart the phone.
+- Leaving a Wi-Fi network can crash the modem's firmware, and Wi-Fi then stays away until a restart. Seen once here with a test kernel and once by the
+  original project (`docs/WIFI_IOS26.md`). The published kernel has the same code for changing networks, but there it was not tried. Turning Wi-Fi off
+  does not disconnect it.
 - The GPU hung four times so far; the cause is not known. The screen can stay broken until a restart; the automatic recovery is not proven.
 - Turning the phone works, but the animation is torn and shows only 4 to 6 pictures. It has also run out of GPU memory twice (screen frozen for seconds).
-- iOS always shows the battery at 25 C and its thermal control does nothing. The phone gets hot; watch it yourself.
-- Do not read `/dev/rufsroot0` or `/dev/ufsroot0` while iOS runs: the kernel stopped once at such a read.
-- A photo once opened black in Photos; it did not happen again. Notes can lose its GPU when it is closed twice right after opening.
+- **The phone gets hot**, 43 to 49 C at the battery in normal use. iOS's own thermal control does nothing here. The kernel now charges less and dims the
+  screen when the battery is hot (1182), but it does not slow the CPU or GPU, and it only works while iOS runs: in OrangeFox the battery reached 52 C
+  while charging.
+- **The battery percentage can be wrong.** Above 45 C the charger chip lowers its own voltage limit and stops at about 80 %, and iOS then shows 100 %.
+- **An empty battery switches the phone off without a proper shutdown**, because iOS is never told that the battery is critical. Charge it in time.
+- A photo once opened black in Photos; it did not happen again.
 - 41 of 42 of Apple's apps tried opened without a crash of their own (Measure crashes), but the main function of 17 is blocked, for example App Store
   ("Cannot Connect"), Weather and Shortcuts. Some background services and widgets crash.
 
@@ -195,7 +207,8 @@ touch /private/var/tmp/crimson.app.com.apple.freeform                 # on the p
 ```
 
 Used this way: Maps, Freeform, Photos (`com.apple.mobileslideshow`), `ScreenshotServicesService`, `SBRendererService`
-(`com.apple.springboard.SBRendererService`). Notes and the Markup editor use an older variant of the same library.
+(`com.apple.springboard.SBRendererService`). Notes and the Markup editor (`MarkupPhotoEditingExtension`) use the same file under
+another name, `app.dylib`. After four launches in a row that end within about 4 seconds, an app starts once without a GPU, then with it again.
 
 ### Your own apps
 

@@ -29,7 +29,7 @@ The Poco F1 boots the **unmodified iOS 18.7.8 userland of the iPhone XR** (`iPho
 | --- | --- | --- | --- |
 | 🍋 | **Bergamota** | The macOS control plane. It shows phone status and the live kernel log, builds boot images, and runs the boot and flash queue. A second-screen Control Plane view also handles sideloading and media upload. | [`apps/Bergamota`](apps/Bergamota) |
 | 🌿 | **Enxerto** | The bootloader ("graft"). Qualcomm ABL starts it from the `boot` partition. It inflates the kernel with the MMU on, hands it a device tree and boots it. It also has its own fastboot and an off-mode charging screen with battery and CPU temperature, which a PC can reach over fastboot without pressing buttons. | [`enxerto/`](enxerto) |
-| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus the patches for the Snapdragon 845 hardware, and this copy's own from 1158 on (USB on Windows, Bluetooth, CPU limits, a 24 MHz clock, safe power-off, video, brightness, GPU recovery). It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
+| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus the patches for the Snapdragon 845 hardware, and this copy's own from 1158 on (USB on Windows, Bluetooth, CPU limits, a 24 MHz clock, battery heat protection, safe power-off, video, brightness, GPU recovery). It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
 | 🏴 | **Renegade** | The patcher. It rewrites every arm64e Mach-O and the whole dyld shared cache so they run on a CPU without pointer authentication. It then builds the flashable iOS root image. | [`tools/renegade`](tools/renegade) |
 
 > [!WARNING]
@@ -67,14 +67,14 @@ State of this copy, tested on **one** Poco F1, 31 December 2026:
 | CPU | All 8 cores, L3 and memory clocks raised, the big cores capped at 75 %. Instead of pointer authentication, the code is rewritten by Renegade |
 | Display | 1080×2246, iOS renders at @3x. Brightness slider works, Auto-Brightness was tried with simulated light only; the panel and backlight are off at sleep. Turning the phone works, but the animation is torn |
 | GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): system UI, Settings icons, wallpapers, Maps, Photos, Freeform, Notes. The home screen swipes at 57 to 60 frames a second. Hung four times so far, cause unknown |
-| Wi-Fi | Works; missing after 2 of 34 starts until the next restart, trigger unknown |
+| Wi-Fi | Works. It was missing after 3 of roughly 40 starts; two causes are handled now, but that is not proven yet. If it is missing, restart |
 | Bluetooth | Works with AirPods, including sound; their microphone was not tried |
 | Touch / buttons | Work |
 | Vibration | The motor works, iOS does not use it yet |
 | Video | H.264 on the CPU, multi-threaded, also for screen recording; the hardware decoder works in test images only |
 | Motion, light, proximity, compass | Deliver data to iOS |
 | USB | CDC-ECM Ethernet, **also recognised by Windows**: SSH at `root@192.168.7.2`, live kernel log on UDP 5140 |
-| Battery / heat | Real fuel gauge and charger state. **About 13 % per hour with the screen off** (measured once), cause unknown. Gets hot; iOS always shows 25 °C and does not protect the battery |
+| Battery / heat | Real fuel gauge and charger state. **About 13 % per hour with the screen off** (measured once), cause unknown. Gets hot; iOS now gets the real battery temperature, and the kernel charges less from 42 °C and dims the screen from 48 °C. When hot, charging stops at about 80 % and iOS wrongly shows 100 %. An empty battery ends without a proper shutdown |
 | **Not working** | Camera, flashlight, phone calls, SMS, mobile data, hotspot, the phone's own speakers and microphone, headphone jack, GPS, passcode, App Store, push, iMessage, FaceTime, AirDrop, Files |
 
 ## Getting started
@@ -101,7 +101,7 @@ python3 tools/extract-dtb.py backup/boot.img dtb/beryllium --live dtb/beryllium/
 
 Without `--live`, it lists every blob (model, `qcom,msm-id`, `qcom,board-id`) and you choose with `--pick N`. `dtb/` and `backup/` are git-ignored, because they hold your phone's serial and calibration data. Enxerto's `build.sh` reads `dtb/beryllium/dtb`, or takes the path from `DTB=`.
 
-**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have this copy's patches (1158 to 1180):
+**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have this copy's patches (1158 to 1185):
 
 ```sh
 gh workflow run xnu.yml -R YOUR_NAME/Bergamota-Enhanced -r enhanced
