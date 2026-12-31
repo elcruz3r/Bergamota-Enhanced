@@ -11,4 +11,8 @@ shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+# built by the scripts beside them
+gpu/cpu-video-*/*.dylib
+gpu/cpu-video-encoder/uji-hp
+tools/sideload/appcontainer
 tools/identity/out/
