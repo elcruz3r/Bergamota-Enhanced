@@ -1,0 +1,53 @@
+1187: charge normally again after a hot battery has cooled down
+
+When the charger chip refused several writes, this driver gave up until the next start. If that happened while the battery was hot, the charge current stayed
+at the hot limit, down to 25 mA. The current is now raised again when the heat step changes, never above what the charger had before this driver touched it.
+Found in a simulation, never seen on the phone.
+
+--- a/bsd/dev/bergamota_charger.c
++++ b/bsd/dev/bergamota_charger.c
+@@ -184,6 +184,8 @@
+ static bool sc_started;
+ static int sc_aiclrerun;                /* bergamotacharger_aiclrerun */
+ static unsigned sc_heat;                /* SUHU-2: row of heat_rows in force */
++static uint8_t sc_fcc_first;            /* FCC before any write of ours, 0 = not read yet */
++static bool sc_heat_moved;              /* the row changed and FCC has not followed it up yet */
+ static int sc_heat_centi = -1;          /* the temperature it came from, -1 = not known */
+ static int sc_heat_add;                 /* test: counted as this much hotter; it can only protect more */
+ SYSCTL_INT(_kern, OID_AUTO, bergamota_heat_add, CTLFLAG_RW | CTLFLAG_LOCKED, &sc_heat_add, 0,
+@@ -605,6 +607,7 @@
+ 	unsigned next = heat_step(sc_heat, known, centi);
+ 	if (next != sc_heat) {
+ 		cs.event = true;
++		sc_heat_moved = true;
+ 	}
+ 	sc_heat = next;
+ 	sc_heat_centi = known ? centi : -1;
+@@ -769,6 +772,9 @@
+ 	}
+ 	for (;;) {
+ 		sc_read_all(&s);
++		if (sc_fcc_first == 0 && s.core_ok) {
++			sc_fcc_first = s.fcc;
++		}
+ 		sc_heat_tick();
+ 		int wrote = 0;
+ 		if (sc_mode == 2 && !cs.failed) {
+@@ -790,6 +796,17 @@
+ 		uint8_t most = (uint8_t)(heat_rows[sc_heat].fcc_ma / SC_STEP_MA);
+ 		if (sc_mode == 2 && sc_heat != 0 && s.core_ok && s.fcc > most) {
+ 			(void)sc_set(R_FCC, &s.fcc, most);
++		} else if (cs.failed && sc_heat_moved && s.core_ok && !sc_unsafe(&s)) {
++			/*
++			 * ISIPULIH-1: nobody else raises it again after sc_control() gave up, and it stayed at 25 mA until the next start.
++			 * Never above what the charger had before us; one accepted write per change of row.
++			 * shortcut: a start on a hot battery may find our own 25 mA from before the restart, then it stays; seen only if that matters
++			 */
++			uint8_t own = sc_fcc_first < sc_fcc_ma / SC_STEP_MA ? sc_fcc_first : (uint8_t)(sc_fcc_ma / SC_STEP_MA);
++			own = own < most ? own : most;
++			if (s.fcc >= own || sc_set(R_FCC, &s.fcc, own) >= 0) {
++				sc_heat_moved = false;
++			}
+ 		}
+ 		sc_started = true;
+ 		sc_publish(&s);

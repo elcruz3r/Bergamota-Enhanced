@@ -1,0 +1,54 @@
+1188: a longer pause before the modem's memory is handed over, and a second retry
+
+Three starts crashed right where the WLAN firmware's memory changes hands, 20 ms after its answer. The pause is 200 ms now. A modem that crashes within 5 s
+of its start is started again up to two times instead of once (1183). Tried on the phone with two crashes made on purpose: Wi-Fi was up after 65 s. That the
+first crash no longer happens is not shown.
+
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -2149,7 +2149,8 @@
+  * crashed remoteproc too), only before the WLAN data path exists. The SLPI start waits until that window is over.
+  */
+ #define MS_EARLY_MS     5000u
+-static bool ms_second;                  /* this is the second start */
++#define MS_AGAIN_MAX    2u              /* WIFI-4: after a real crash the second modem can die of the first one's XPU violation */
++static uint32_t ms_second;              /* starts after the first one */
+ static volatile bool ms_done;           /* the modem stage is over: nothing left to wait for */
+ static uint32_t ms_stale;               /* what the crashed modem left in "slave-kernel" (fatal bit set) */
+ 
+@@ -5416,7 +5417,13 @@
+ 			}
+ 		}
+ 		wf.nreg = cnt;
+-		wl_sleep(20);                   /* ath10k: the SDM845 XPU update needs a pause after msa-info */
++		/*
++		 * ath10k: the SDM845 modem crashes on a security violation when these regions change hands too soon after its
++		 * msa-info answer; it waits 20 ms. Three starts on this phone crashed right here with 20 ms (WIFI-4).
++		 */
++		uint64_t t_msa = ms_now_ms();
++		wl_sleep(200);
++		printf("BERGAMOTA IPC: wlfw: %llu ms between msa-info and the assignment\n", ms_now_ms() - t_msa);
+ 		for (unsigned k = 0; k < cnt; k++) {
+ 			if (!wf_msa_assign(k, true)) {
+ 				wf_fail("msa hyp-assign failed", 0);
+@@ -8135,7 +8142,7 @@
+ 	}
+ out:
+ 	bergamota_log_sync();
+-	bool early = wl.service && !ms_second && mw.fatal && mw.fatal_ms < MS_EARLY_MS && !wce.pool;
++	bool early = wl.service && ms_second < MS_AGAIN_MAX && mw.fatal && mw.fatal_ms < MS_EARLY_MS && !wce.pool;
+ 	if (!(keep && (mpss == 1 ? running : alive))) {
+ 		ms_teardown();
+ 	}
+@@ -8150,8 +8157,9 @@
+ 	/* only when every region came back; the MPSS stays the modem's until the new MBA runs (ms_mpss_segments reclaims it) */
+ 	if (early && ipc.wlfw && ipc.rmtfs_perm == VMBIT(SCM_VMID_HLOS) && !ms.mba_assigned && !ms.scm_dead &&
+ 	    ms.mpss_perm == VMBIT(SCM_VMID_MSS_MSA)) {
+-		printf("BERGAMOTA MSS: the modem crashed %llu ms after its start: starting it once more\n", mw.fatal_ms);
+-		ms_second = true;
++		printf("BERGAMOTA MSS: the modem crashed %llu ms after its start: starting it once more (%u of %u)\n", mw.fatal_ms,
++		    ms_second + 1, MS_AGAIN_MAX);
++		ms_second++;
+ 		/* the mappings, the open QMP channel, mpss_perm and mpss_loading stay */
+ 		memset(ms.arc, 0, sizeof(ms.arc));
+ 		ms.snoc = ms.memnoc = ms.reset_out = ms.mnoc_set = ms.mpss_running = ms.smp2p_nego = ms.ssr_ack = false;

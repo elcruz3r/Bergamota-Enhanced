@@ -1,0 +1,65 @@
+1189: leaving a Wi-Fi network no longer crashes the modem, and Wi-Fi off really disconnects
+
+VDEV_DOWN was sent while the access point's peer still existed, and the firmware stopped in _wlan_vdev_down each time. The peer is deleted first now, and
+VDEV_DOWN waits until the firmware has let go of it. This also happened without touching the switch, when the router dropped the phone. Turning Wi-Fi off in
+Settings now ends the association, and it stays off.
+
+--- a/bsd/dev/bergamota_80211.c
++++ b/bsd/dev/bergamota_80211.c
+@@ -491,8 +491,8 @@
+ 	uint16_t rl;
+ 	int err;
+ 
+-	if (s8.stage != 3) {
+-		return ENXIO;                           /* nothing to join with a null backend */
++	if (s8.stage != 3 || !s8.power) {
++		return ENXIO;                           /* nothing to join with a null backend, or the radio is off */
+ 	}
+ 	if (req->data == 0 || req->len < 0x200 || req->len > 4096) {
+ 		printf("BERGAMOTA 80211: ASSOCIATE with %u bytes: refused\n", req->len);
+@@ -680,6 +680,9 @@
+ 		if (on != s8.power) {
+ 			s8.power = on;
+ 			printf("BERGAMOTA 80211: radio %s\n", on ? "on" : "off");
++			if (!on && s8.stage == 3) {
++				(void)bergamota_wlan_leave();   /* RADIO-1: off ends the association, as a real driver's power down does */
++			}
+ 			s8_post_event(M_POWER_CHANGED, NULL, 0);
+ 		}
+ 		return 0;
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -7022,15 +7022,11 @@
+ 		    in > 2000)) {
+ 			/*
+ 			 * the deauthentication out and the TX queues empty (mac80211 flushes them before the driver's
+-			 * disassoc; boot 52: VDEV_DOWN with frames pending asserted the firmware in _wlan_vdev_down), then
+-			 * VDEV_DOWN and PEER_DELETE
++			 * disassoc), then PEER_DELETE. VDEV_DOWN waits for PEER_UNMAP: sent while the AP's peer still
++			 * existed it asserted the firmware both times (_wlan_vdev_down:3440)
+ 			 */
+ 			if (sta.tx_inflight) {
+-				printf("BERGAMOTA WLAN sta: %u frames never completed: VDEV_DOWN anyway\n", sta.tx_inflight);
+-			}
+-			if (sta.vdev_up) {
+-				sta_wmi(c, scan_cmd(c, 0x5007, 94, v, 4), "vdev down");
+-				sta.vdev_up = false;
++				printf("BERGAMOTA WLAN sta: %u frames never completed: deleting the peer anyway\n", sta.tx_inflight);
+ 			}
+ 			sta.had_peer = sta.peer;
+ 			if (sta.peer) {
+@@ -7042,6 +7038,14 @@
+ 			sta.down_step = 1;
+ 			sta.t_ms = now;
+ 		} else if (sta.down_step == 1 && ((sta.wq_n == 0 && (!sta.had_peer || !sta.peer_mapped)) || in > 1000)) {
++			if (sta.had_peer && sta.peer_mapped) {
++				printf("BERGAMOTA WLAN sta: no PEER_UNMAP in 1 s\n");
++			}
++			printf("BERGAMOTA WLAN sta: %llu ms after the peer delete:%s vdev stop\n", in, sta.vdev_up ? " vdev down," : "");
++			if (sta.vdev_up) {
++				sta_wmi(c, scan_cmd(c, 0x5007, 94, v, 4), "vdev down");
++				sta.vdev_up = false;
++			}
+ 			if (sta.vdev_started) {
+ 				sta.stopped = false;
+ 				v[1] = v[2] = 0;

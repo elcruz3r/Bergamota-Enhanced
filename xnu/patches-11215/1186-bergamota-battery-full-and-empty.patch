@@ -1,0 +1,77 @@
+1186: full means full, and iOS is told when the battery is empty
+
+Above 45 C the PMI8998 lowers its own voltage limit by 300 mV and reports the end of the charge at about 80 %; iOS then showed 100 %. The end of a charge
+now counts as full only when the fuel gauge says 95 % or more. Seen on the phone: the charger stopped at 4.08 V and the screen kept showing 79 %.
+
+The critical level was never set, so an empty battery cut the power without a shutdown. It is now set after three polls in a row, while the battery is being
+emptied, at 3.4 V with 5 % or less, or at 3.2 V whatever the gauge says. iOS shuts down in good order then; that part was not tried on the phone.
+
+--- a/iokit/Kernel/arm/BergamotaBattery.cpp
++++ b/iokit/Kernel/arm/BergamotaBattery.cpp
+@@ -17,8 +17,10 @@
+ extern "C" int bergamota_spmi_init(void);
+ extern "C" int bergamota_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ #include "../../../bsd/dev/bergamota_suhu.h"
++#include "../../../bsd/dev/bergamota_isi.h"
+ static int bergamota_batt_centi = BSU_FALLBACK;     /* what publish() says; written by the polling thread only */
+ static bool bergamota_batt_measured;
++static bool bergamota_batt_critical;            /* as above; stays false where the charge is only estimated */
+ /* SUHU-2: the same for bergamota_charger.c's heat steps, one word so a reader never sees half of it */
+ #define BATT_UNKNOWN    (-100000)
+ static volatile int bergamota_batt_known = BATT_UNKNOWN;
+@@ -151,7 +153,7 @@
+ 	setIsCharging(charging);
+ 	setAtWarnLevel(false);
+ 	/* An uncalibrated voltage curve must not assert a critical shutdown. */
+-	setAtCriticalLevel(false);
++	setAtCriticalLevel(bergamota_batt_critical);
+ 	setVoltage(mv);
+ 	setAmperage(ma);
+ 	setTimeRemaining(0xffff); /* Unknown (AppleSmartBattery's 65535); never zero minutes. */
+@@ -368,7 +370,7 @@
+ 	bool external = (usb & 0x10u) != 0;          /* USBIN_PLUGIN_RT_STS */
+ 	unsigned state = charger & 7u;
+ 	bool charging = external && state >= 1 && state <= 4;
+-	bool full = external && state == 5;          /* TERMINATE_CHARGE */
++	bool full = external && bisi_full(state == 5, percent);          /* TERMINATE_CHARGE */
+ 	int ma = 0;
+ 	bool currentValid = readWord(0x41a2, &rawCurrent, sid);
+ 	if (currentValid) {
+@@ -376,6 +378,8 @@
+ 		/* FG: positive = discharging, 488.281 uA/bit; IOPMPowerSource: positive = charging, mA */
+ 		ma = (int)(-((int64_t)signedRaw * 488281) / 1000000);
+ 	}
++	static unsigned low;
++	bergamota_batt_critical = bisi_critical(&low, currentValid ? ma < 0 : !external, percent, mv);
+ 	publish(full ? 100 : percent, mv, ma, external, external, charging, full, true, currentValid);
+ }
+ 
+--- /dev/null
++++ b/bsd/dev/bergamota_isi.h
+@@ -0,0 +1,26 @@
++/*
++ * BATERAI-1: when this kernel calls the battery full, and when empty. No memory, no register writes.
++ * Above 45.0 C the PMI8998 lowers its float voltage by 300 mV by itself (0x4164 and 0x1091, read on the phone 31-12: 4395 -> 4095 mV)
++ * and then says TERMINATE at about 80 %. Full therefore also needs the gauge to say so.
++ */
++#define BISI_FULL       95u     /* % of the gauge: a real end of charge at 4395 mV is above it */
++#define BISI_SAMPLES    3u      /* in a row, one each poll: a short load dip is not an empty battery */
++
++static inline bool
++bisi_full(bool terminated, unsigned percent)
++{
++	return terminated && percent >= BISI_FULL;
++}
++
++/* SpringBoard shuts the phone down in good order at this (18.7.8, -[SBUIController updateBatteryState:]); without it the power is just gone.
++ * Only while the battery is being emptied, plugged in or not. 3200 mV whatever the gauge says, for a gauge that is wrong. */
++static inline bool
++bisi_critical(unsigned *low, bool emptying, unsigned percent, unsigned mv)
++{
++	if (!emptying || mv > (percent <= 5 ? 3400u : 3200u)) {
++		*low = 0;
++	} else if (*low < BISI_SAMPLES) {
++		(*low)++;
++	}
++	return *low >= BISI_SAMPLES;
++}

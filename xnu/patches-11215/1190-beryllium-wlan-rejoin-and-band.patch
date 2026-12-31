@@ -1,0 +1,141 @@
+1190: join again after an attempt the access point left unanswered, and prefer the stronger band
+
+After one unanswered attempt the firmware kept the frames of every later one, and Wi-Fi stayed away until a restart. The virtual device is now deleted and
+made anew after such an attempt. Why the firmware does it is not known. Below -60 dBm a 5 GHz network counts up to 10 dB weaker than it is, and when only a
+5 GHz network below -70 dBm was found, one more scan is made first. Tried on the phone with failed attempts forced on purpose and in two normal starts; a
+router that drops the phone while data is on its way was not seen since.
+
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -6664,9 +6664,11 @@
+ 		if (has_rsn != (sta.req.rsn_ie_len != 0)) {
+ 			continue;
+ 		}
+-		if (b->rssi > best_rssi) {
++		/* 31-12: 5 GHz at -77 dBm won over 2.4 GHz at -81, lost its frames and the AP within 7 s (WIFI-6) */
++		int score = b->rssi - (b->mhz > 4900 ? MIN(MAX(-60 - b->rssi, 0), 10) : 0);    /* no step: noise must not flip the choice */
++		if (score > best_rssi) {
+ 			best = (int)i;
+-			best_rssi = b->rssi;
++			best_rssi = score;
+ 		}
+ 	}
+ 	if (best >= 0 && bergamota_wlan_bss_get((unsigned)best, b) == 0) {
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -6182,7 +6182,8 @@
+ 	/* firmware state */
+ 	bool vdev_started, vdev_up, peer, peer_mapped, start_resp, stopped, sec_ind, ptk_installed, connected, by_ap;
+ 	unsigned down_step;
+-	bool had_peer, flushed;
++	bool had_peer, flushed, rescanned, unsent;
++	uint32_t anew;
+ 	unsigned txlog;                 /* TX completions logged (budget) */
+ 	uint8_t eapol_hold[256];        /* message 1 that arrived before PEER_ASSOC / VDEV_UP were through */
+ 	uint16_t eapol_hold_len;
+@@ -6219,6 +6220,7 @@
+ static LCK_MTX_DECLARE(sta_lock, &sta_grp);
+ 
+ static void sta_set_state(int s);
++static void scan_again(void);
+ static void sta_fail(int result, const char *why);
+ 
+ /* ---- WMI command queue ---- */
+@@ -6733,7 +6735,7 @@
+ 	sta.eapol_msdu = -1;
+ 	sta.eapol_hold_len = 0;
+ 	sta.aid = 0;
+-	sta.flushed = false;
++	sta.flushed = sta.rescanned = sta.unsent = false;
+ 	sta.txlog = 0;
+ 	memset(&sta.ar, 0, sizeof(sta.ar));
+ 	sta.svc_mgmt_wmi = wmi_svc_on(76);      /* WMI_TLV_SERVICE_MGMT_TX_WMI */
+@@ -6897,9 +6899,20 @@
+ 	if (sta.req_pending && sta.state == ST_IDLE) {
+ 		sta_begin();
+ 	}
++	now = ms_now_ms();      /* the calls above may have changed the state and its start */
++	in = now - sta.t_ms;
+ 	switch (sta.state) {
+ 	case ST_STOPSCAN:
+-		if (wf.state == WS_SCAN_DONE) {
++		if (wf.state == WS_SCAN_DONE && sta.mhz > 4900 && sta.rssi < -70 && !sta.rescanned) {
++			printf("BERGAMOTA WLAN sta: only 5 GHz at %d dBm so far: one more scan first\n", sta.rssi);
++			sta.rescanned = true;
++			sta.tries = 1;                  /* not the scan to stop */
++			sta.t_ms = now;
++			scan_again();
++		} else if (wf.state == WS_SCAN_DONE) {
++			if (sta.rescanned) {
++				(void)sta_pick_bss();   /* finds none: the first choice stays */
++			}
+ 			sta_vdev_start();
+ 			sta_set_state(ST_START);
+ 		} else if (wf.state == WS_SCANNING && sta.tries == 0) {
+@@ -6909,7 +6922,7 @@
+ 			sta.tries++;
+ 		} else if (wf.state != WS_SCANNING && wf.state != WS_SCAN_SETUP) {
+ 			sta_fail(BERGAMOTA_WLAN_JOIN_FAILED, "WLAN service not idle");
+-		} else if (in > 3000) {
++		} else if (in > (sta.rescanned ? 4500 : 3000)) {
+ 			sta_fail(BERGAMOTA_WLAN_JOIN_TIMEOUT, "the running scan did not stop");
+ 		}
+ 		break;
+@@ -6949,6 +6962,7 @@
+ 		} else if (in > 200 + 100 * (sta.svc_mgmt_wmi ? 0 : 1)) {
+ 			if (sta.tries >= 3) {
+ 				bool acked = sta.mgmt_status == 0;
++				sta.unsent = !acked;
+ 				sta_fail(sta.state == ST_AUTH ? (acked ? BERGAMOTA_WLAN_JOIN_AUTH_NO_RESP : BERGAMOTA_WLAN_JOIN_AUTH_NO_ACK) :
+ 				    (acked ? BERGAMOTA_WLAN_JOIN_ASSOC_NO_RESP : BERGAMOTA_WLAN_JOIN_ASSOC_NO_ACK), "no response from the AP");
+ 			} else {
+@@ -7020,8 +7034,8 @@
+ 		uint8_t c[32];
+ 		uint32_t v[3] = { 0, 0, 0 };
+ 		if (sta.down_step == 0 && sta.tx_inflight && sta.peer && !sta.flushed && in > 800) {
+-			/* frames still in the firmware: PEER_FLUSH_TIDS (all TIDs), as ath10k does before a peer goes */
+-			uint32_t fl[4] = { 0, 0, 0, 0xffffffffu };
++			/* frames still in the firmware: PEER_FLUSH_TIDS, as ath10k does before a peer goes */
++			uint32_t fl[4] = { 0, 0, 0, ~(1u << 17) };   /* not the management TID (ath10k_flush) */
+ 			memcpy(&fl[1], sta.bssid, 6);
+ 			sta_wmi(c, scan_cmd(c, 0x6003, 99, fl, 16), "peer flush tids");
+ 			sta.flushed = true;
+@@ -7062,6 +7076,16 @@
+ 			}
+ 			sta.down_step = 2;
+ 			sta.t_ms = now;
++		} else if (sta.down_step == 2 && sta.unsent && sta.stopped && sta.wq_n == 0) {
++			/* 31-12: after a join the AP left unanswered, the firmware kept the next one's frames until PEER_DELETE */
++			uint32_t w[5] = { 0, 2, 0, 0, 0 };
++			sta.unsent = false;
++			printf("BERGAMOTA WLAN sta: the last frame was not acked (status %d): vdev 0 made anew (%u)\n", sta.mgmt_status, ++sta.anew);
++			sta_wmi(c, scan_cmd(c, 0x5002, 87, v, 4), "vdev delete");
++			memcpy(&w[3], scan_mac, 6);
++			sta_wmi(c, scan_cmd(c, 0x5001, 86, w, 20), "vdev create");
++			sta_vdev_param(0x30, 1, "tx encap native wifi");
++			sta.t_ms = now;
+ 		} else if (sta.down_step == 2 && ((sta.wq_n == 0 && (sta.stopped || !sta.vdev_started)) || in > 2000)) {
+ 			if (sta.vdev_started && !sta.stopped) {
+ 				printf("BERGAMOTA WLAN sta: no VDEV_STOPPED in 2 s (%u WMI commands still queued: dropped)\n", sta.wq_n);
+@@ -7239,7 +7263,7 @@
+ 	}
+ 	case 0x6001:                            /* PEER_STA_KICKOUT: the firmware lost the AP */
+ 		sta.kickouts++;
+-		printf("BERGAMOTA WLAN sta: firmware kickout of the AP in %s\n", st_name[sta.state]);
++		printf("BERGAMOTA WLAN sta: firmware kickout of the AP in %s (tx %llu, %llu failed)\n", st_name[sta.state], sta.tx_frames, sta.tx_fail);
+ 		if (sta.state == ST_CONNECTED) {
+ 			sta.by_ap = true;
+ 			sta_teardown_start(4);  /* inactivity */
+@@ -7629,6 +7653,12 @@
+ 		scan_req = scan_req && sta.state == ST_IDLE;
+ 		return;
+ 	}
++	scan_again();
++}
++
++static void
++scan_again(void)
++{
+ 	lck_mtx_lock(&scan_lock);
+ 	scan_req = false;
+ 	wf.state = WS_SCAN_SETUP;
