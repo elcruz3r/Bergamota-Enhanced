@@ -55,7 +55,7 @@ Qualcomm ABL (stock, unlocked)
 
 ## Status
 
-State of this copy, tested on **one** Poco F1, 31 December 2026:
+State of this copy, tested on **one** Poco F1, 1 January 2027:
 
 > [!CAUTION]
 > **Anything you store in this iOS can be lost, and anyone with the phone can read it.** The iOS volume of the test phone was damaged on 29 December 2026 and twice more after forced power-offs or crashes. Power-off now empties the storage's write cache, and the volume has a journal. That protects the file system, not the contents of files. There is no passcode and no encryption. Details: [docs/ENHANCED.md](docs/ENHANCED.md#known-problems).
@@ -63,19 +63,20 @@ State of this copy, tested on **one** Poco F1, 31 December 2026:
 | Area | State |
 | --- | --- |
 | iOS | 18.7.8 (22H352) to the home screen. 41 of 42 of Apple's apps tried open without crashing, but the main function of 17 is blocked (App Store, Messages, FaceTime, Weather, …). Safari, Notes, Freeform, Photos with editing, Maps, News, Passwords and screen recording work. Your own apps can be [installed](docs/ENHANCED.md#your-own-apps) |
-| Boot screens | Dark theme, halftone transitions, fade into the lock screen; off-mode charging screen with battery and CPU temperature |
-| CPU | All 8 cores, L3 and memory clocks raised, the big cores capped at 75 %. Instead of pointer authentication, the code is rewritten by Renegade |
+| Boot screens | Dark theme, halftone transitions, fade into the lock screen; off-mode charging screen with battery and CPU temperature, an info page and what a PC is doing over the cable. A boot menu is there but was not tried on the phone yet |
+| CPU | All 8 cores, L3 and memory clocks raised, the big cores capped at 75 %. Threads that draw the interface use the fast cores first; what that costs in power was not measured. Instead of pointer authentication, the code is rewritten by Renegade |
 | Display | 1080×2246, iOS renders at @3x. Brightness slider works, Auto-Brightness was tried with simulated light only; the panel and backlight are off at sleep. Turning the phone works, but the animation is torn |
 | GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): system UI, Settings icons, wallpapers, Maps, Photos, Freeform, Notes. The home screen swipes at 57 to 60 frames a second. Hung four times so far, cause unknown |
 | Wi-Fi | Works, joins again by itself after a disconnect, and stays off when switched off. The modem's firmware can still crash while it starts; it is started again then. If Wi-Fi is missing, restart |
 | Bluetooth | Works with AirPods, including sound; their microphone was not tried |
 | Touch / buttons | Work |
+| Torch | iOS's Torch button lights the rear LEDs and they go off by themselves after 5 minutes. Brightness reacts slightly late, and levels 3 and 4 look alike. [Installed separately](docs/ENHANCED.md#torch), and again after every iOS restore |
 | Vibration | The motor works, iOS does not use it yet |
 | Video | H.264 on the CPU, multi-threaded, also for screen recording; the hardware decoder works in test images only |
 | Motion, light, proximity, compass | Deliver data to iOS |
 | USB | CDC-ECM Ethernet, **also recognised by Windows**: SSH at `root@192.168.7.2`, live kernel log on UDP 5140 |
 | Battery / heat | Real fuel gauge and charger state. **About 13 % per hour with the screen off** (measured once), cause unknown. Gets hot; iOS now gets the real battery temperature, and the kernel charges less from 42 °C and dims the screen from 48 °C. When hot, charging stops at about 80 %. The shutdown on an empty battery was not tried |
-| **Not working** | Camera, flashlight, phone calls, SMS, mobile data, hotspot, the phone's own speakers and microphone, headphone jack, GPS, passcode, App Store, push, iMessage, FaceTime, AirDrop, Files |
+| **Not working** | Camera, phone calls, SMS, mobile data, hotspot, the phone's own speakers and microphone, headphone jack, GPS, passcode, App Store, push, iMessage, FaceTime, AirDrop, Files |
 
 ## Getting started
 
@@ -101,7 +102,7 @@ python3 tools/extract-dtb.py backup/boot.img dtb/beryllium --live dtb/beryllium/
 
 Without `--live`, it lists every blob (model, `qcom,msm-id`, `qcom,board-id`) and you choose with `--pick N`. `dtb/` and `backup/` are git-ignored, because they hold your phone's serial and calibration data. Enxerto's `build.sh` reads `dtb/beryllium/dtb`, or takes the path from `DTB=`.
 
-**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have this copy's patches (1158 to 1185):
+**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have this copy's patches (1158 to 1194):
 
 ```sh
 gh workflow run xnu.yml -R YOUR_NAME/Bergamota-Enhanced -r enhanced

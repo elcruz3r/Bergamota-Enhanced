@@ -10,7 +10,7 @@ few changes, tested on **one** Poco F1. Report problems with these changes here,
 
 ## What is different
 
-State on 31 December 2026. "In use" means it is installed on the one test phone. "Not proven" means it is installed, but the case it is for has
+State on 1 January 2027. "In use" means it is installed on the one test phone. "Not proven" means it is installed, but the case it is for has
 not come up since, or was only imitated on a PC.
 
 ### Boot screens (Enxerto)
@@ -23,6 +23,18 @@ not come up since, or was only imitated on a PC.
 | Charging screen: battery, CPU and fastboot cards | `enxerto/charge*.c` | in use; the battery sensor may read about 5 C low |
 | Charging screen is reachable from a PC (fastboot, Windows driver by itself) | `enxerto/msos.h`, `usb_dwc3.c` | in use |
 | Menu with Volume Down without a cable, power off after 2 minutes without a cable | `enxerto/charge_mode.c` | in use, not tested by hand |
+| The charging screen really goes dark: the backlight driver is switched off too | `enxerto/pmic.c`, `charge_mode.c` | in use |
+| Info page (Volume Up on the charging screen): installed version, how iOS ended last time, battery; the end of the kernel log after a panic or a hang | `enxerto/charge.c`, `bergamota.c` | in use; the keys were not tried by hand |
+| Boot menu (hold Volume Up at the POCO logo): start iOS, info, fastboot, power off. It never writes, and starts iOS after 30 s without a key | `enxerto/menu.c` | installed, **not tried on the phone** |
+| A card with what goes over the cable: direction, name, MB, percent, speed | `enxerto/proses.h` | in use |
+| A PC can read `boot` and `userdata`, the temperatures and the battery: `oem read`, `oem telemetri`, `oem status` | `enxerto/fastboot.c`, `storage.c`, `proses.h` | in use, read only |
+| Fast storage check: many pieces in one command, as fingerprints or contents (`oem daftar`), and where the time goes (`oem waktu`) | `enxerto/daftar.h`, `ukur.h` | in use; see below |
+
+The storage check reads the metadata of the iOS volume from outside. Through this bootloader it took 59 and 45 s; one command per piece took 312 s, and
+the recovery OrangeFox 101 s. The copies were the same byte for byte. Only the phone's side is here; the script on the PC is not published, `daftar.h` describes
+the format. The new bootloader does not make the start longer: 0.03 s more on average, two starts each, which is less than the difference between two
+starts. Its newer texts are in Indonesian ("Nyalakan iOS" = start iOS, "Matikan HP" = power off), because these are the installed files. Holding
+Power and Volume Down for the stock fastboot, and the change from the 18 to iOS, were not checked again with this version.
 
 ### Kernel (`xnu/patches-11215`)
 
@@ -61,10 +73,15 @@ not come up since, or was only imitated on a PC.
 | 1188 | 200 ms instead of 20 ms before the modem's memory is handed over; up to two more starts after a crash | in use; tried with two crashes made on purpose |
 | 1189 | Leaving a network no longer crashes the modem; Wi-Fi off in Settings disconnects and stays off | in use, tried on the phone |
 | 1190 | Wi-Fi joins again after an attempt the router left unanswered; a weak 5 GHz network no longer wins over a better 2.4 GHz one | in use; tried with failures made on purpose |
+| 1191 | Threads that draw the interface use the fast cores first, while the screen is lit | in use; swiping went from 20.9 to 19.2 ms a picture; **power use not measured**, standing aside when the chip slows down from heat not proven |
+| 1192 | One lock for everybody on the power chip's bus; the key driver read it without one | in use; failed key reads went from 42 in 3 minutes to none in 28; a long charge was not tried |
+| 1193 | Charging control gives up after six refused writes in a row, not six since the start | in use, not proven (tried on a PC) |
+| 1194 | The rear LEDs as a torch, off by itself after 300 s, when hot, on a fault and at shutdown | in use, needs `bergamotatorch=3`; the stops for heat and for a fault were not seen on the phone |
 
 The patches come from the files the installed kernel was built from. Two parts of that kernel are not here: an unfinished GPS test, which is off, and a
 shorter USB descriptor that 1158 makes unnecessary. The combination published here was compiled file by file, but never linked or started as such. 1186 to 1190 were applied to the files
-of the previous installed kernel and gave exactly the files of the present one.
+of the kernel installed before them and gave exactly the files of the next one. For 1191 to 1194 the six files they touch were made with every patch here that
+touches them, from the first to 1194; they are exactly the files the installed kernel was built from.
 
 Boot-args of the installed image, on top of the usual ones:
 
@@ -72,6 +89,7 @@ Boot-args of the installed image, on top of the usual ones:
   `tools/adt-bluetooth.py` and Qualcomm's firmware from your own phone.
 - Sensors, brightness, vibration, touch: `bergamotasensors=3 bergamotaslpisee=1 bergamotaslpikeep=1 bergamotabl=1 bergamotahaptic=1 bergamotatouchdelay=20`
 - CPU, GPU, time: `bergamotacores=0xff bergamotalmh=1 bergamotacpufreq_big_max=75 bergamotagpuidle=2000 bergamotatb24=1`, and `bergamotaddrmax=1` in place of 2
+- Torch: `bergamotatorch=3`; it also needs `tools/adt-torch.py`. `kern.bergamota_inti1=0` turns 1191 off while iOS runs.
 - `serial=1` in place of 3: with 3 a kernel thread kept one core busy all the time.
 
 `xnu/experimental/venus-bringup.patch` starts the hardware video codec's firmware. It decodes nothing and is not in the build.
@@ -93,6 +111,7 @@ Boot-args of the installed image, on top of the usual ones:
 | GPU for Maps, Freeform, Photos and its editor, Notes, screenshots, wallpaper blur | see [Apps with a GPU](#apps-with-a-gpu) | in use; home screen swipe went from 44 to 57-60 frames a second |
 | The Auto button in Photos | `gpu/crimson-patches/photos-auto.py` | in use |
 | Sound route to Bluetooth headphones | `tools/bergamotanet/audio-route.sh` (builds HakiOS's plug-in) | in use with AirPods |
+| The Torch button in Control Center | `tools/bergamotanet/torch.m`, linked into `cameracaptured`; see [Torch](#torch) | in use; on, off, brightness, off after 5 minutes, and off when `cameracaptured` or SpringBoard dies were tried on the phone |
 | Settings survives connected AirPods | `tools/bergamotanet/settings-icons.m`, linked into Settings | in use |
 | HFS+ journal on the root volume | `tools/bergamotanet/bergamotajournal.c` | in use since 30 December |
 | Install your own apps | `tools/sideload` | the original was used for a test app of ours; this English copy passed its PC test only |
@@ -105,7 +124,8 @@ Boot-args of the installed image, on top of the usual ones:
   catalog never reached the storage. It was repaired from a PC. The metadata was damaged twice more after a forced power-off or a panic. Since then
   power-off empties the write cache (1166) and the volume has a journal, which was replayed once after a panic and left the volume clean. The journal
   protects the file system, **not the contents of files**. Watch the kernel log for `hfs_mark_inconsistent` and stop using the volume when it appears.
-- **Nothing is protected.** No passcode, no encryption; saved passwords can be read by anyone with the phone.
+- **Nothing is protected.** No passcode, no encryption; saved passwords can be read by anyone with the phone. The bootloader gives the iOS volume
+  to any PC on the cable (`oem read`), as a recovery system on an unlocked phone does.
 - **The battery drains with the screen off**, about 13 % per hour (measured once, 100 to 19 % in about six hours, mostly screen off). That is about 1.6
   to 2 W. The cause is not known. Screen off only turns the light and panel off; the CPU never sleeps deeply.
 - **Wi-Fi was sometimes missing after a start**, in 3 of roughly 40. Two causes were found: the modem's firmware crashed while it started (now started
@@ -121,14 +141,17 @@ Boot-args of the installed image, on top of the usual ones:
 - **When hot, charging stops at about 80 %.** Above 45 C the charger chip lowers its own voltage limit; this protects the battery and is left alone. iOS
   shows the real percentage then (1186).
 - **An empty battery**: iOS is now told in time to shut down in good order (1186), but this was never tried on the phone. Charge it in time.
+- **Torch**: a new brightness shows slightly late, and levels 3 and 4 look alike (the driver has six steps). Installing iOS again removes the button; run the
+  installer again.
+- **1191 and the battery**: whether the fast cores cost more power was not measured. `kern.bergamota_inti1=0` is the old behaviour, until the next start.
 - A photo once opened black in Photos; it did not happen again.
 - 41 of 42 of Apple's apps tried opened without a crash of their own (Measure crashes), but the main function of 17 is blocked, for example App Store
   ("Cannot Connect"), Weather and Shortcuts. Some background services and widgets crash.
 
 Not working:
 
-- Camera, flashlight, calls, SMS, mobile data, hotspot, the main speaker, the phone's microphone and the headphone jack. The speakers and the
-  flashlight driver were only tried in test images. The microphone of AirPods was not tried.
+- Camera, calls, SMS, mobile data, hotspot, the main speaker, the phone's microphone and the headphone jack. The speakers were only tried in test images.
+  The microphone of AirPods was not tried.
 - GPS: the engine answers in tests, iOS gets nothing. Vibration: the motor works, iOS does not use it yet.
 - The hardware video decoder decoded H.264 correctly in test images; no app uses it yet.
 - Passcode, push notifications, iMessage, FaceTime, App Store, AirDrop, Siri suggestions. From reading the code, Apple's services refuse a device that
@@ -215,6 +238,21 @@ touch /private/var/tmp/crimson.app.com.apple.freeform                 # on the p
 Used this way: Maps, Freeform, Photos (`com.apple.mobileslideshow`), `ScreenshotServicesService`, `SBRendererService`
 (`com.apple.springboard.SBRendererService`). Notes and the Markup editor (`MarkupPhotoEditingExtension`) use the same file under
 another name, `app.dylib`. After four launches in a row that end within about 4 seconds, an app starts once without a GPU, then with it again.
+
+### Torch
+
+The kernel needs 1194, the boot-arg `bergamotatorch=3` and a device tree with `/product/camera` (`tools/adt-torch.py IN.adt OUT.adt`). Then, with your own
+`cameracaptured` from the root of iOS 18.7.8:
+
+```sh
+SDK=$SDK tools/bergamotanet/torch-build.sh cameracaptured OUT                        # OUT then holds an Apple program: do not share it
+PHONE=root@ADDRESS tools/bergamotanet/torch-install.sh install OUT                   # then restart iOS normally; also: check, remove
+tools/bergamotanet/torch-test.sh && tools/bergamotanet/torch-install-test.sh         # on a PC, without a phone
+```
+
+It replaces one iOS program and changes one stored answer (is there a flash?); the originals stay on the phone, and `remove` puts them back. When the library
+does not start, `install` undoes itself. **Run it again after installing iOS again.** `touch /private/var/tmp/torch.off` and ending `cameracaptured`
+switches it off without changing files. The code is the installed one with English names and messages; this copy of the installer passed its PC test only.
 
 ### Your own apps
 
