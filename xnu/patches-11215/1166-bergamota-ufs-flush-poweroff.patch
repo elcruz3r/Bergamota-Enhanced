@@ -1,0 +1,78 @@
+1166: empty the storage's write cache at power-off, unmount and sync
+
+Shut Down ended in PSCI SYSTEM_OFF, which cuts the UFS supply, and nothing had emptied the device's write cache; hfs_unmount and hfs_sync on a volume
+without a journal did not either. Power-off now flushes (three tries, then 5 s of idle), and so do unmount and sync. The final flush waits up to 3 s for
+the command in flight, except in a panic. Checked on the phone: 1800 files written right before a normal shutdown, twice, all intact afterwards.
+Whether this was the only cause of the damaged volumes in docs/ENHANCED.md is not known.
+
+--- a/bsd/bergamota_hfs/core/hfs_vfsops.c
++++ b/bsd/bergamota_hfs/core/hfs_vfsops.c
+@@ -2068,6 +2068,11 @@
+ 
+ 	VNOP_FSYNC(hfsmp->hfs_devvp, MNT_WAIT, context);
+ 
++	if ((hfsmp->hfs_flags & HFS_READ_ONLY) == 0) {
++		int flush = hfs_flush(hfsmp, HFS_FLUSH_CACHE);
++		printf("hfs: unmount: device cache flush -> %d\n", flush);
++	}
++
+ 	hfs_close_jvp(hfsmp);
+ 
+ 	/*
+@@ -2499,6 +2504,8 @@
+ 
+ 	if (hfsmp->jnl) {
+ 	    hfs_flush(hfsmp, HFS_FLUSH_JOURNAL);
++	} else if ((error = hfs_flush(hfsmp, HFS_FLUSH_CACHE)) != 0 && error != ENOTTY && error != ENOTSUP) {
++	    allerror = error;	/* no journal: nothing else empties the device's write cache */
+ 	}
+ 
+ 	hfs_lock_mount(hfsmp);
+--- a/bsd/dev/bergamota_reboot.c
++++ b/bsd/dev/bergamota_reboot.c
+@@ -393,7 +393,18 @@
+ 	if (!bergamota_board_beryllium()) {
+ 		return -1;
+ 	}
++	/* PSCI cuts the UFS supply: what the device acknowledged but holds in its write cache would be lost */
+ 	printf("BERGAMOTA REBOOT: powering off (PSCI SYSTEM_OFF)\n");
++	int flush = bergamota_ufs_flush_final();
++	for (int i = 0; i < 2 && flush != 0 && flush != ENXIO; i++) {
++		printf("BERGAMOTA REBOOT: UFS cache flush -> %d, again\n", flush);
++		delay(500 * 1000);
++		flush = bergamota_ufs_flush_final();
++	}
++	printf("BERGAMOTA REBOOT: UFS cache flush -> %d%s\n", flush, flush ? " (NOT flushed)" : "");
++	if (flush != 0 && flush != ENXIO) {
++		delay(5000 * 1000);     /* last resort: idle time for the device to write its cache itself */
++	}
+ 	sr_psci_system_off();
+ 	delay(2000 * 1000);
+ 	printf("BERGAMOTA REBOOT: PSCI SYSTEM_OFF returned, staying halted\n");
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -1648,14 +1648,21 @@
+ 	if (!su.ready || !su.writable) {
+ 		return ENXIO;
+ 	}
+-	if (!lck_mtx_try_lock(&bergamota_ufs_lock)) {
+-		ss.final_flush_skipped++;
+-		return EBUSY;
++	/* A normal shutdown can wait for the command in flight (3 s); a panic or a caller that cannot block only tries. */
++	for (int i = 0; !lck_mtx_try_lock(&bergamota_ufs_lock); i++) {
++		if (i >= 300 || !ml_get_interrupts_enabled() || get_preemption_level() != 0) {
++			ss.final_flush_skipped++;
++			return EBUSY;
++		}
++		(void)tsleep(&bergamota_ufs_sync_chan, PZERO, "ufsflushfinal", MAX(1, hz / 100));
+ 	}
+ 	/* 1020: the console ring too (a panic's text), as the log thread will not run again */
+ 	int error = os_atomic_load(&bergamota_log_running, acquire) ?
+ 	    bergamota_log_write_locked(os_atomic_load(&bergamota_log_flushed, acquire),
+ 	    os_atomic_load(&bergamota_log_total, relaxed)) : ufs_sync_cache();
++	if (error) {
++		error = ufs_sync_cache();       /* a failed log write returns before its flush */
++	}
+ 	ss.final_flushes++;
+ 	lck_mtx_unlock(&bergamota_ufs_lock);
+ 	return error;

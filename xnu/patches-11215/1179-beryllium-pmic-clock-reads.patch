@@ -1,0 +1,91 @@
+1179: PMIC: no panic at a late first write, and clock bytes are read until two agree
+
+The first write to a PMIC peripheral mapped its channel with ml_io_map(), which panics once that space is full (setting the clock was such a write).
+A wrong byte in the PMIC's clock made a right wall clock look wrong; a byte now counts only when two reads in a row are the same.
+
+--- a/bsd/dev/bergamota_spmi.c
++++ b/bsd/dev/bergamota_spmi.c
+@@ -21,12 +21,14 @@
+ #include <sys/errno.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <vm/pmap.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include "bergamota_spmi.h"
+ #include "bergamota_board.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+ 
+ #define SP_CORE_PA 0x0c440000u
+ #define SP_OBS_PA  0x0e600000u
+@@ -315,7 +317,8 @@
+ 	if (sp_nwch >= SP_WCH_MAX || sp_atomic) {
+ 		return 0;
+ 	}
+-	vm_offset_t va = ml_io_map(SP_CHNL_PA + 0x10000u * apid, 0x1000);
++	/* a first write can come after boot, when io_submap is full: ml_io_map would panic */
++	vm_offset_t va = ml_io_map_unmappable(SP_CHNL_PA + 0x10000u * apid, 0x1000, VM_WIMG_IO);
+ 	if (!va) {
+ 		return 0;
+ 	}
+@@ -435,12 +438,33 @@
+ #define SR_T_MIN         1735689600ull   /* 2025-01-01: older is not a real wall clock */
+ #define SR_T_MAX         4102444800ull   /* 2100-01-01 */
+ 
++/*
++ * One read in a while returns 0 or another value (see hap_get). In the offset that made timed's next clock setting "correct" a right value
++ * (3 times in the logs of 29-12); in the raw seconds it would store a wrong one. So a byte counts only when two reads in a row agree.
++ */
++static int
++sr_get(unsigned addr, uint8_t *v)
++{
++	uint8_t a, b;
++	for (int i = 0; i < 5; i++) {
++		if (bergamota_spmi_read(0, addr, &a) == 0) {
++			delay(20);
++			if (bergamota_spmi_read(0, addr, &b) == 0 && a == b) {
++				*v = a;
++				return 0;
++			}
++		}
++		delay(200);
++	}
++	return -1;
++}
++
+ static int
+ sr_read32(unsigned addr, uint32_t *v)
+ {
+ 	uint8_t b[4];
+ 	for (unsigned i = 0; i < 4; i++) {
+-		if (bergamota_spmi_read(0, addr + i, &b[i]) != 0) {
++		if (sr_get(addr + i, &b[i]) != 0) {
+ 			return -1;
+ 		}
+ 	}
+@@ -453,12 +477,12 @@
+ sr_raw(uint32_t *raw)
+ {
+ 	uint8_t ctrl = 0, b0 = 0;
+-	if (!bergamota_board_beryllium() || bergamota_spmi_init() != 0 || bergamota_spmi_read(0, SR_RTC_CTRL, &ctrl) != 0 ||
++	if (!bergamota_board_beryllium() || bergamota_spmi_init() != 0 || sr_get(SR_RTC_CTRL, &ctrl) != 0 ||
+ 	    !(ctrl & SR_EN)) {
+ 		return -1;
+ 	}
+ 	for (int t = 0; t < 2; t++) {
+-		if (sr_read32(SR_RTC_READ, raw) != 0 || bergamota_spmi_read(0, SR_RTC_READ, &b0) != 0) {
++		if (sr_read32(SR_RTC_READ, raw) != 0 || sr_get(SR_RTC_READ, &b0) != 0) {
+ 			return -1;
+ 		}
+ 		if (b0 == (uint8_t)*raw) {
+@@ -473,7 +497,7 @@
+ sr_offset(uint32_t *off)
+ {
+ 	uint8_t actl = SR_EN;
+-	if (bergamota_spmi_read(0, SR_ALARM_CTRL, &actl) != 0 || (actl & SR_EN)) {
++	if (sr_get(SR_ALARM_CTRL, &actl) != 0 || (actl & SR_EN)) {
+ 		return -1;
+ 	}
+ 	return sr_read32(SR_ALARM_DATA, off);

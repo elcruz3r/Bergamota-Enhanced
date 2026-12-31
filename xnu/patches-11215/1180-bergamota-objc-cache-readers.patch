@@ -1,0 +1,81 @@
+1180: libobjc's method cache on cores without 16-byte atomic loads
+
+iOS 18's libobjc writes a cache entry with one stp and reads it with one ldp, and relies on FEAT_LSE2, which these cores lack. A reader could see the new
+selector with the old method pointer, 0, and jump to address 0: rare crashes in SpringBoard, Photos, lsd and geod. The four readers are changed when their
+page is read in: an instruction that only fed the removed pointer authentication becomes "if the pointer is 0, take the slow path". The page of any other
+iOS build is left alone. bergamotaobjc=0 turns it off. No crash of this kind was seen since, but they were rare before, too.
+
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -7884,6 +7884,60 @@
+ 	return FALSE;
+ }
+ 
++/*
++ * BERGAMOTA: iOS 18's libobjc adds a method cache entry {imp, sel} with one
++ * stp (cache_t::insert, +0x309c) and objc_msgSend reads it with one ldp,
++ * without a barrier. That needs 16-byte single-copy atomicity (FEAT_LSE2),
++ * which SDM845's cores do not have: a reader that meets the new sel with the
++ * old imp, 0, jumps to address 0 (seen in SpringBoard, Photos, lsd, geod).
++ * After the hit each of the four readers runs "eor x10, x10, x1", which only
++ * fed the pointer authentication that the PAC-free cache no longer has. Here
++ * it becomes "cbz x17, <the reader's own miss path>": the slow path takes the
++ * runtime lock and finds the finished entry.
++ * libobjc's first page is at 0x84000 of dyld_shared_cache_arm64e.01 (22H352);
++ * a page with other words there is left alone. Runs once per page-in, before
++ * the page is mapped, after its hash was checked. bergamotaobjc=0: off.
++ */
++#define BERGAMOTA_OBJC_OFFSET   0x84000ull
++#define BERGAMOTA_OBJC_LDP      0xa8ff25b1u     /* ldp x17, x9, [x13], #-16 */
++#define BERGAMOTA_OBJC_EOR1     0xca01014au     /* eor x10, x10, x1 */
++#define BERGAMOTA_OBJC_EOR2     0xca10014au     /* eor x10, x10, x16 */
++
++static TUNABLE(uint32_t, bergamota_objc, "bergamotaobjc", 1);
++
++static const struct {
++	uint16_t        hit;            /* first instruction after the hit */
++	uint16_t        miss;           /* where the same reader goes on a miss */
++} bergamota_objc_readers[] = {
++	{ 0x1c44, 0x20a0 },             /* objc_msgSend */
++	{ 0x1d64, 0x2140 },             /* objc_msgLookup */
++	{ 0x1efc, 0x20a0 },             /* objc_msgSendSuper2 */
++	{ 0x1fdc, 0x2140 },             /* objc_msgLookupSuper2 */
++};
++
++static void
++bergamota_objc_page(vm_page_t page, memory_object_offset_t mo_offset, const uint32_t *w)
++{
++	const unsigned n = sizeof(bergamota_objc_readers) / sizeof(bergamota_objc_readers[0]);
++
++	if (mo_offset != BERGAMOTA_OBJC_OFFSET || !bergamota_objc) {
++		return;
++	}
++	for (unsigned i = 0; i < n; i++) {
++		unsigned h = bergamota_objc_readers[i].hit / 4;
++		if (w[h - 3] != BERGAMOTA_OBJC_LDP || w[h] != BERGAMOTA_OBJC_EOR1 || w[h + 1] != BERGAMOTA_OBJC_EOR2) {
++			return;
++		}
++	}
++	ppnum_t pp = VM_PAGE_GET_PHYS_PAGE(page);
++	for (unsigned i = 0; i < n; i++) {
++		unsigned h = bergamota_objc_readers[i].hit, m = bergamota_objc_readers[i].miss;
++		ml_phys_write_word_64(ptoa_64(pp) + h, 0xb4000000u | ((m - h) / 4) << 5 | 17);      /* cbz x17, m */
++	}
++	pmap_sync_page_data_phys(pp);
++	printf("BERGAMOTA OBJC: libobjc method cache readers fixed (%u)\n", n);
++}
++
+ void
+ vm_page_validate_cs_mapped_slow(
+ 	vm_page_t       page,
+@@ -7932,6 +7986,10 @@
+ 	page->vmp_cs_tainted |= tainted;
+ 	page->vmp_cs_nx |= nx;
+ 
++	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE && page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
++		bergamota_objc_page(page, mo_offset, (const uint32_t *)kaddr);
++	}
++
+ #if CHECK_CS_VALIDATION_BITMAP
+ 	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
+ 	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {

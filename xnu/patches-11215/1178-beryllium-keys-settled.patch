@@ -1,0 +1,44 @@
+1178: believe a key only when two reads agree
+
+Now and then a PMIC read returns another register's byte, which was a key press of one poll: the volume indicator appeared by itself. 9 of 9 real presses
+were still seen.
+
+--- a/bsd/dev/bergamota_keys.c
++++ b/bsd/dev/bergamota_keys.c
+@@ -87,6 +87,19 @@
+ 	return false;
+ }
+ 
++/*
++ * Now and then one read returns another register's byte (GPIO status 0x10, 0x20,
++ * 0x79: only 0 and 1 exist), which was a key press of one poll. Believe a value
++ * when the previous poll read the same one.
++ */
++static bool
++keys_settled(uint16_t *last, bool ok, uint8_t value)
++{
++	bool same = ok && *last == value;
++	*last = ok ? value : KEYS_NO_APID;
++	return same;
++}
++
+ static void
+ keys_wait(void)
+ {
+@@ -101,6 +114,7 @@
+ {
+ 	int state[3] = {0, 0, 0};
+ 	unsigned errors = 0;
++	uint16_t last_pon = KEYS_NO_APID, last_gpio = KEYS_NO_APID;
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+@@ -116,6 +130,8 @@
+ 		} else {
+ 			errors = 0;
+ 		}
++		pok = keys_settled(&last_pon, pok, pon);
++		gok = keys_settled(&last_gpio, gok, gpio);
+ 		for (int k = 0; k < 3; ++k) {
+ 			if ((k == 1 ? gok : pok) && now[k] != state[k]) {
+ 				state[k] = now[k];
