@@ -2,7 +2,9 @@
  * bergamota-bridge.c: bergamota-sensorbridge.dylib for backboardd = upstream's sensorbridge.c (sensors to HID events, rotation) unchanged, plus the
  * brightness slider. CoreBrightness finds no Apple panel here, so what backboardd sets on its BrightnessSystem goes nowhere; its two methods
  * are wrapped: "DisplayBrightness" also goes to kern.bergamota_bl (boot-arg bergamotabl=1). Same idea as HakiOS's inject_brightness.c.
- * Off: no boot-arg, or the file /private/var/tmp/bergamota-bl.off. Automatic brightness only with the file bergamota-bl.auto (untuned curve).
+ * Off: no boot-arg, or the file /private/var/tmp/bergamota-bl.off. Automatic brightness only with the file bergamota-bl.auto (untuned curve),
+ * and only while iOS's own Auto-Brightness switch is on (mg-ambient-light.py makes iOS show it). Test: bergamota-bridge-test.c.
+ * snapshot-wait.c, included at the end, is a separate fix for app snapshots.
  */
 #include "sensorbridge.c"
 
@@ -13,6 +15,7 @@ static CFTypeRef (*bl_copy0)(id, SEL, CFTypeRef);
 static pthread_mutex_t bl_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rb_policy bl_policy;
 static bool bl_auto, bl_auto_ok;
+static id bl_self;                                       /* backboardd's BrightnessSystem, once seen */
 static double bl_now = -1;                              /* slider position shown, 0..1 */
 
 static bool
@@ -23,7 +26,18 @@ bl_write(double s)
 }
 
 static double bl_nits(double s) { return 2 + 418 * pow(s, 2.2); }       /* nominal, as brightness_policy.h */
+static double bl_position(int level) { return level > 40 ? fmin(1, sqrt((level - 40) / 4055.)) : 0; }    /* kernel: 40 + 4055 s^2 */
 static double bl_slider(double n) { return pow(fmax(0, fmin(1, (n - 2) / 418)), 1 / 2.2); }
+
+static void
+bl_seen(id self)
+{
+	pthread_mutex_lock(&bl_lock);
+	if (bl_self == NULL && self != NULL) {
+		bl_self = (id)CFRetain((CFTypeRef)self);
+	}
+	pthread_mutex_unlock(&bl_lock);
+}
 
 /* The level in a DisplayBrightness value: a number, or {Brightness, Commit} as backboardd sends it; -1 if neither. */
 static double
@@ -43,6 +57,7 @@ static uintptr_t
 bl_set(id self, SEL sel, CFTypeRef value, CFTypeRef key)
 {
 	static int told;
+	bl_seen(self);
 	if (key != NULL && CFGetTypeID(key) == CFStringGetTypeID()) {
 		double s = CFEqual(key, CFSTR("DisplayBrightness")) || CFEqual(key, CFSTR("DisplayInitialBrightness")) ? bl_level(value) : -1;
 		if (s >= 0) {
@@ -82,6 +97,7 @@ bl_set(id self, SEL sel, CFTypeRef value, CFTypeRef key)
 static CFTypeRef
 bl_copy(id self, SEL sel, CFTypeRef key)
 {
+	bl_seen(self);
 	if (key != NULL && CFGetTypeID(key) == CFStringGetTypeID() && (CFEqual(key, CFSTR("CBBrightnessControlAvailable")) ||
 	    (bl_auto_ok && CFEqual(key, CFSTR("CBAutoBrightnessAvailable"))))) {
 		return CFRetain(kCFBooleanTrue);
@@ -94,8 +110,34 @@ static void *
 bl_auto_thread(__unused void *arg)
 {
 	pthread_setname_np("bergamota brightness");
-	for (int shown = -1;;) {
+	for (int shown = -1, tick = 0;; tick++) {
 		usleep(100000);
+		if (tick % 10 == 0) {
+			/* what iOS itself holds: the setting survives a restart without anybody moving the switch. Asked without our lock. */
+			pthread_mutex_lock(&bl_lock);
+			id system = bl_self;
+			pthread_mutex_unlock(&bl_lock);
+			CFTypeRef v = system ? bl_copy0(system, sel_registerName("copyPropertyForKey:"), CFSTR("DisplayBrightnessAuto")) : NULL;
+			int on = -1, level = 0;
+			size_t size = sizeof(level);
+			if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID()) {
+				on = CFBooleanGetValue(v);
+			} else if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+				CFNumberGetValue(v, kCFNumberIntType, &on);
+			}
+			if (v != NULL) {
+				CFRelease(v);
+			}
+			pthread_mutex_lock(&bl_lock);
+			if (on >= 0 && (on != 0) != bl_auto) {
+				bl_auto = on != 0;
+				say("bergamota-bl: automatic %d (iOS's setting)\n", on);
+			}
+			if (bl_now < 0 && sysctlbyname(BL_SYSCTL, &level, &size, NULL, 0) == 0) {
+				bl_now = bl_position(level);
+			}
+			pthread_mutex_unlock(&bl_lock);
+		}
 		pthread_mutex_lock(&lock);
 		double lux = automatic_sample_at ? automatic_lux : -1;
 		pthread_mutex_unlock(&lock);
@@ -108,7 +150,13 @@ bl_auto_thread(__unused void *arg)
 			bl_now += (to - bl_now) * .1;
 			int v = (int)(bl_now * 1000 + .5);
 			if (abs(v - shown) >= 3 && bl_write(bl_now)) {
+				static uint64_t said;
+				uint64_t t = micros(mach_absolute_time());
 				shown = v;
+				if (t - said > 5000000) {
+					said = t;
+					say("bergamota-bl: %.0f lux -> slider %.3f, going to %.3f\n", lux, bl_now, to);
+				}
 			}
 		}
 		pthread_mutex_unlock(&bl_lock);
@@ -145,3 +193,36 @@ bl_init(void)
 		pthread_detach(thread);
 	}
 }
+
+/*
+ * backboardd makes no wrapper for a proximity service whose "Placement" does not read 1 at that moment (0x100062410), and bs_map: then puts
+ * NSNull in its list, which gets every BKHIDUISensorConfiguring message: -[NSNull applyUIMode:], SIGABRT (0x1000047c8). Let NSNull ignore them.
+ */
+static uintptr_t
+null_ignore(__unused id self, SEL sel)
+{
+	static int told;
+	if (told++ < 4) {
+		say("bergamota-null: a sensor without a wrapper got %s\n", sel_getName(sel));
+	}
+	return 0;
+}
+
+__attribute__((constructor)) static void
+null_init(void)
+{
+	static const char *names[][2] = { { "applyUIMode:", "v@:@" }, { "updateCharacteristics:", "v@:@" }, { "resetCalibration", "v@:" },
+	    { "proximityDidUnoccludeAfterScreenWake", "v@:" }, { "supportsProximityLPAEventTransitions", "B@:" }, { "service", "@@:" } };
+	Class cls = objc_getClass("NSNull");
+	int n = 0;
+
+	if (strcmp(getprogname(), "backboardd") != 0 || cls == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		n += class_addMethod(cls, sel_registerName(names[i][0]), (IMP)null_ignore, names[i][1]);
+	}
+	say("bergamota-null: %d of 6 methods added\n", n);
+}
+
+#include "snapshot-wait.c"
