@@ -90,6 +90,10 @@ at block 0x2b8c00, 109643 MiB per the xnu driver log); `oem gpt` shows what was 
   at the start of the download buffer** (a previously downloaded image is lost). Answer `OKAYn=<hex blocks>`. Read-only.
 - `upload`: `DATA<hex8 len>`, the staged bytes on the bulk IN endpoint, `OKAY` (the standard command behind `fastboot get_staged FILE`). So the host runs
   `fastboot oem hash:userdata:0:40000000:10000` then `fastboot get_staged out.bin` (1 GiB at 64 KiB blocks = 16384 hashes = 256 KiB).
+- `oem read:<boot|userdata>:<offset>:<length>` (hex, multiples of 4096, at most the download buffer): stages what the storage holds; `fastboot get_staged FILE` fetches it. Reads only.
+- `oem daftar:<hash|baca>:<boot|userdata>`: the same for a list of up to 4096 pieces sent with `fastboot stage`, as BLAKE2b-128 fingerprints or contents; the format is in `daftar.h`. Reads only.
+- `oem telemetri`: battery temperature, voltage, current and charge, CPU temperature. `oem waktu`: where the time went since the last report (`ukur.h`).
+- `oem status:<run|ok|fail|off>:<0-1000|from-to|->:<text>` and `oem data:<total bytes, hex|->:<text>`: only for the screen, what the PC is doing (`fastboot.c`, `proses.h`).
 - `oem verify:1|0` (also `getvar verify`): after every write the range is read back from UFS and compared; a mismatch fails the command (`read-back verify FAILED`). Persists until reboot.
 - `oem gpt`: INFO lines with the LUNs and the allowlisted partitions found.
 - `oem selftest:<p>`: read-only test of the UFS read path with **dirty CPU caches** (the kernel-side corruption scenario): inside a cached window both scratch halves are filled with patterns,

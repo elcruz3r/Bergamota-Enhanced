@@ -9,7 +9,7 @@
  * Everything is READ ONLY (battery fuel gauge + SCHG status on PMI8998 = SID 2, PM8998 PON =
  * SID 0) except (a) the PMI8998 WLED backlight brightness (SID 3, peripheral 0xd9), which
  * pmic_wled_set() writes through the arbiter's write channel (the five registers of the kernel's
- * backlight fade) and (b) the seven SMB2 charger registers of the kernel's bergamotacharger=2 control,
+ * backlight fade), its module enable (0xd846, pmic_wled_power()) and (b) the seven SMB2 charger registers of the kernel's bergamotacharger=2 control,
  * through pmic_chg_write() (charger.c). No other write is reachable.
  */
 
@@ -44,6 +44,8 @@ void pmic_read_batt(struct pmic_batt *b);
 #define PMIC_KEY_VOLDN	2u	/* PM8998 PON RESIN_N RT status (Volume Down on beryllium) */
 #define PMIC_KEY_ERR	0x80u	/* read failed: no key state */
 unsigned pmic_keys(void);
+/* Volume Up, PM8998 GPIO6 (active low, set up by ABL; the kernel reads it the same way, bergamota_keys.c). Unreadable = not pressed. */
+int pmic_volup(void);
 /* PON_REASON1 (bit 4 = USB_CHG, bit 7 = KPDPWR), -1 when unreadable. Informational only. */
 int pmic_pon_reason(void);
 /*
@@ -58,6 +60,7 @@ int pmic_reboot_mode(unsigned mode);
 int pmic_wled_get(uint16_t v[2]);
 int pmic_wled_set(const uint16_t v[2]);	/* 0 = written, latched and read back, -1 = not (originals restored) */
 int pmic_wled_enabled(void);		/* MOD_EN bit 7 */
+int pmic_wled_power(int on);		/* switch MOD_EN bit 7, read back; at level 0 with the module on the panel still glows */
 
 /* SMB2 charger (SID 2): read any readable register (CHGR 0x10, USBIN 0x13, MISC 0x16, FG 0x40/0x41). */
 int pmic_chg_read(unsigned addr, uint8_t *v);

@@ -72,6 +72,9 @@ const char *stor_scan(struct stor *s);
 const struct stor_part *stor_find(struct stor *s, const char *name, const char **why);
 
 /* off/len multiples of STOR_BLK, inside the partition. */
+/* SHA-256 of the first len bytes of the partition, through the scratch area; no progress calls. Read only. */
+const char *stor_sha256(struct stor *s, const struct stor_part *p, uint64_t len, uint8_t out[32]);
+const char *stor_read(struct stor *s, const struct stor_part *p, uint64_t off, uint64_t len, uint8_t *out);
 const char *stor_write(struct stor *s, const struct stor_part *p, uint64_t off, const uint8_t *src, uint64_t len);
 const char *stor_fill(struct stor *s, const struct stor_part *p, uint64_t off, uint64_t len, uint32_t pattern);
 /* Whole partition: UNMAP, falling back to zeroing for partitions <= 1 GiB. */

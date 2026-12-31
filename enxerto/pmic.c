@@ -31,6 +31,7 @@
 /* PM8998 PON (SID 0, base 0x800) */
 #define PON_REASON1	0x0808
 #define PON_RT		0x0810
+#define GPIO6_RT	0xc510	/* PM8998 GPIO6 status: 0 = Volume Up pressed, 1 = released */
 #define PON_SPARE	0x088f	/* PON_SOFT_RB_SPARE: reboot reason in bits 7:1 */
 
 /* PMI8998 WLED (SID 3): control 0xd800, sink 0xd900 */
@@ -115,7 +116,7 @@ static int read_allowed(unsigned sid, unsigned addr)
 	if (sid == SID_PMI8998)
 		return p == 0x10 || p == 0x13 || p == 0x16 || p == 0x40 || p == 0x41;
 	if (sid == SID_PM8998)
-		return p == 0x08;
+		return p == 0x08 || addr == GPIO6_RT;
 	if (sid == SID_WLED)
 		return p == 0xd8 || p == 0xd9;
 	return 0;
@@ -225,6 +226,13 @@ unsigned pmic_keys(void)
 	return v & (PMIC_KEY_POWER | PMIC_KEY_VOLDN);
 }
 
+int pmic_volup(void)
+{
+	uint8_t v;
+
+	return !spmi_read(SID_PM8998, GPIO6_RT, &v) && !v;
+}
+
 int pmic_pon_reason(void)
 {
 	uint8_t v;
@@ -261,6 +269,7 @@ static int write_allowed(unsigned sid, unsigned addr, unsigned len)
 	if (sid != SID_WLED)
 		return 0;
 	switch (addr) {
+	case 0xd846:	/* module enable, pmic_wled_power() */
 	case 0xd947:	/* sink SYNC */
 		return len == 1;
 	case 0xd957:	/* string 0 / 1 brightness, 16 bit */
@@ -342,6 +351,19 @@ int pmic_wled_enabled(void)
 	uint8_t m;
 
 	return !spmi_read(SID_WLED, WLED_MOD_EN, &m) && (m & 0x80);
+}
+
+/* Same order as the kernel's blSet() and Linux: level first, then the module, both ways. */
+int pmic_wled_power(int on)
+{
+	uint8_t m, got;
+
+	if (spmi_read(SID_WLED, WLED_MOD_EN, &m))
+		return -1;
+	m = (uint8_t)(on ? m | 0x80 : m & 0x7f);
+	if (spmi_write(WLED_MOD_EN, m, 1))
+		return -1;
+	return !spmi_read(SID_WLED, WLED_MOD_EN, &got) && got == m ? 0 : -1;
 }
 
 static int wled_put(const uint16_t v[2])

@@ -57,6 +57,8 @@ struct fb_platform {
 	const char *(*part_erase)(void *ctx, const char *name);
 	/* 16 bytes (BLAKE2b-128) per block of bs bytes into out; bs is a power of two, 4 KiB..2 MiB */
 	const char *(*part_hash)(void *ctx, const char *name, uint64_t off, uint64_t len, uint32_t bs, uint8_t *out);
+	/* len bytes of the partition into out (oem read); read only */
+	const char *(*part_read)(void *ctx, const char *name, uint64_t off, uint64_t len, uint8_t *out);
 	void (*set_verify)(void *ctx, int on);
 	/* oem selftest:<p>: read-only UFS read-path test with dirty caches (NULL = pass) */
 	const char *(*part_selftest)(void *ctx, const char *name);
@@ -66,10 +68,14 @@ struct fb_platform {
 	void (*gpt_info)(void *ctx, struct fb *fb);
 	/* getvar bergamota-draw: numbers of the last screen change; may be NULL */
 	void (*draw)(void *ctx, char *out, unsigned cap);
+	/* oem status: kind FB_ST_*, permille lo..hi (lo < 0: no number); may be NULL */
+	void (*status)(void *ctx, int kind, int lo, int hi, const char *text);
 	/* getvar usb-speed: "high", "super", "full", ...; may be NULL */
 	const char *(*usb_speed)(void *ctx);
 	/* getvar bergamota-charger (raw=0) / bergamota-charger-raw (raw=1): at most 47 characters into buf; may be NULL */
 	void (*charger)(void *ctx, int raw, char *buf, unsigned n);
+	/* an oem command this file does not know: 0 = neither do I, "" = done, else why not; may be NULL */
+	const char *(*oem)(void *ctx, struct fb *fb, const char *cmd);
 };
 
 /* what a long command is doing, for the screen */
@@ -77,6 +83,12 @@ struct fb_platform {
 #define FB_OP_FLASH	1
 #define FB_OP_ERASE	2
 #define FB_OP_HASH	3
+/* what the laptop reports with oem status */
+#define FB_ST_NONE	0
+#define FB_ST_RUN	1
+#define FB_ST_OK	2
+#define FB_ST_FAIL	3
+#define FB_ST_TEXT	41	/* text and its NUL */
 /* The only partitions that may ever be written, erased or hashed. */
 int fb_part_allowed(const char *name);
 

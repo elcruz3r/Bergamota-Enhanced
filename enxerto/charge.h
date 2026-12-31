@@ -43,6 +43,8 @@ void charge_ui_redraw(const struct charge_view *v);
 void charge_ui_splash(void);
 /* Redraw whatever differs from the last call. */
 void charge_ui_update(const struct charge_view *v);
+/* What Volume Up shows, from bg_info (bergamota.h): 1 = info, 2 = the end of the last log. The whole screen, for bergamota_compose. */
+void charge_ui_page(const struct charge_view *v, int page);
 /* One-line notice above the footer in colour fg (0 or "" clears it). */
 void charge_ui_notice(const char *s, uint32_t fg);
 /* Small muted diagnostic lines at the bottom (0 hides). */

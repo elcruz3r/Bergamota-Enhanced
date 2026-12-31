@@ -17,6 +17,8 @@
 #include "board.h"
 #include "bergamota.h"
 #include "trans.h"
+#include "artdraw.h"
+#include "blake2b.h"
 #include "bootui.h"
 #include "cache.h"
 #include "charger.h"
@@ -182,14 +184,66 @@ static int bg_quit;
 
 static uintptr_t g_dtb;
 
+struct bg_status bg_status;
+static int st_lo, st_hi;
+static uint64_t st_t_ms, up_done, up_len;
+#define STATUS_LOST_MS	120000		/* the laptop's script is gone: say so instead of "working" forever */
+
+static void status_set(int kind, int lo, int hi, const char *text)
+{
+	unsigned i = 0;
+
+	bg_status.kind = kind;
+	bg_status.permille = st_lo = lo;
+	st_hi = hi;
+	st_t_ms = ms_now();
+	for (; text[i] && i < sizeof bg_status.text - 1; i++)
+		bg_status.text[i] = text[i];
+	bg_status.text[i] = 0;
+	if (bg_step)
+		bg_step(BG_STATUS);
+}
+
+static void proses_lupa(void);
+
+static void p_status(void *ctx, int kind, int lo, int hi, const char *text)
+{
+	(void)ctx;
+	if (bg_status.kind != FB_ST_RUN || kind == FB_ST_NONE)
+		proses_lupa();		/* the card belongs to the job before */
+	status_set(kind, lo, hi, text);
+}
+
+/* oem read moves the bar over the first half of from..to, sending the data over the second. */
+static void status_move(void)
+{
+	uint64_t half;
+
+	if (bg_status.kind != FB_ST_RUN)
+		return;
+	if (up_len)
+		half = 500 + up_done * 500 / up_len;
+	else if (g_fb->op_kind == FB_OP_HASH && g_fb->op_total)
+		half = (g_fb->op_done + g_fb->op_sub) * 500 / g_fb->op_total;
+	else
+		return;
+	int pm = st_lo + (int)((uint64_t)(st_hi - st_lo) * (half > 1000 ? 1000 : half) / 1000);
+	if (pm > bg_status.permille)
+		bg_status.permille = pm;
+	st_t_ms = ms_now();
+}
+
 static void draw_fastboot(void)
 {
 	fbui_init(entry_why);
+	proses_ui_ulang();
+	proses_ui(STAGE_PORTRAIT_W, 1);
 }
 
 static void draw_starting(void)
 {
 	fbui_init(entry_why);
+	proses_ui_ulang();
 	fbui_status("STARTING", "", FBUI_NOBAR, LABEL);
 }
 
@@ -273,6 +327,9 @@ static void sb_mib(struct sb *b, uint64_t bytes)
 	sb_u(b, t % 10);
 }
 
+#include "proses.h"
+#include "ukur.h"
+
 static void ui_diag(enum usb_state st, int show)
 {
 	static char l0[96], l1[96], l2[96];
@@ -314,7 +371,7 @@ static void sb_rate(struct sb *b, uint64_t bytes, uint64_t ms)
 }
 
 static char last_summary[64];	/* result of the last flash/hash, shown while idle */
-static uint64_t op_t0_ms, dl_t0_ms;
+static uint64_t op_t0_ms;
 static int op_prev_kind;
 
 /* no lookup table of string pointers (ABS64 relocations) */
@@ -339,7 +396,6 @@ static void upper(struct sb *b, const char *s)
 static void ui_update(void)
 {
 	static char text[48], detail[72];
-	static uint64_t prev_dl_want;
 	struct fb *fb = g_fb;
 	enum usb_state st = usb_dwc3_state();
 	struct sb bt = { text, 0, sizeof text }, bd = { detail, 0, sizeof detail };
@@ -352,10 +408,7 @@ static void ui_update(void)
 		op_prev_kind = fb->op_kind;
 		op_t0_ms = now;
 	}
-	if (fb && fb->dl_want && !prev_dl_want)
-		dl_t0_ms = now;
-	prev_dl_want = fb ? fb->dl_want : 0;
-	if (fb && fb->op_kind != FB_OP_NONE) {
+	if (fb && fb->op_kind != FB_OP_NONE && !(fb->op_kind == FB_OP_HASH && bg_status.kind == FB_ST_RUN)) {
 		/* partition, MiB done, speed (Bergamota style: lime status, pale detail) */
 		uint64_t done = fb->op_done + fb->op_sub, total = fb->op_total;
 		unsigned pm = total ? (unsigned)(done * 1000 / total) : 0;
@@ -374,16 +427,27 @@ static void ui_update(void)
 		}
 		permille = (int)pm;
 		fg = TEXT;
-	} else if (fb && fb->dl_want) {
+	} else if (fb && fb->dl_want > DAFTAR_BESAR) {
 		unsigned pm = (unsigned)(fb->dl_got * 1000 / fb->dl_want);
-		sb_str(&bt, "RECEIVING ");
-		if (fb->label[0]) {
-			sb_str(&bt, fb->label); sb_str(&bt, " ");
-		}
-		sb_u(&bt, pm / 10); sb_str(&bt, "%");
-		sb_str(&bd, "("); sb_mib(&bd, fb->dl_got); sb_str(&bd, " / "); sb_mib(&bd, fb->dl_want); sb_str(&bd, " MiB)  ");
-		sb_rate(&bd, fb->dl_got, now - dl_t0_ms);
+		sb_str(&bt, "BEKERJA");		/* the numbers are on the card */
+		sb_str(&bd, "jangan cabut kabel");
 		permille = (int)pm;
+		fg = TEXT;
+	} else if (bg_status.kind) {
+		int run = bg_status.kind == FB_ST_RUN;
+		sb_str(&bt, bg_status.text);
+		if (run)
+			permille = proses_permille();
+		if (run && bg_status.permille >= 0) {
+			permille = bg_status.permille;
+			sb_str(&bt, " "); sb_u(&bt, (unsigned)permille / 10); sb_str(&bt, "%");
+		}
+		sb_str(&bd, run ? "BEKERJA, jangan cabut kabel" : bg_status.kind == FB_ST_OK ? "BERHASIL" : "GAGAL");
+		fg = bg_status.kind == FB_ST_FAIL ? FBUI_ERR_COLOR : TEXT;
+	} else if (pr.jalan) {
+		sb_str(&bt, "BEKERJA");
+		sb_str(&bd, "jangan cabut kabel");
+		permille = proses_permille();
 		fg = TEXT;
 	} else if (st == USB_ST_CONFIGURED) {
 		if (fb && fb->dl_len) {
@@ -407,6 +471,7 @@ static void ui_update(void)
 		sb_str(&bd, "plug in the USB cable");
 	}
 	fbui_status(text, detail, permille, fg);
+	proses_ui(STAGE_PORTRAIT_W, 1);
 	{
 		static char chg[48];
 
@@ -417,11 +482,20 @@ static void ui_update(void)
 }
 
 /* Cheap enough to call from every wait loop: updates at most every 250 ms. */
-static void ui_tick(void)
+static void ui_tick_isi(void)
 {
+	status_move();
 	if (bg_step) {
-		if (!g_fb || (g_fb->op_kind == FB_OP_NONE && !g_fb->dl_want))
+		/* reading (hash, oem read) leaves the charging screen alone, dark or lit */
+		if (!g_fb || ((g_fb->op_kind == FB_OP_NONE || g_fb->op_kind == FB_OP_HASH) && g_fb->dl_want <= DAFTAR_BESAR)) {
+			static int shown;
+			if (bg_status.kind == FB_ST_RUN && (bg_status.permille != shown || pr.baru) && ms_now() - ui_last_ms >= 250) {
+				bg_step(BG_STATUS);
+				shown = bg_status.permille;
+				ui_last_ms = ms_now();
+			}
 			return;
+		}
 		bg_leave();
 	}
 	uint64_t t = ms_now();
@@ -430,6 +504,14 @@ static void ui_tick(void)
 	ui_last_ms = t;
 	enxerto_charger_tick(0);	/* re-plug / APSD / temperature re-check, at most every 5 s */
 	ui_update();
+}
+
+static void ui_tick(void)
+{
+	uint64_t t = uk_t();
+
+	ui_tick_isi();
+	uk.layar += uk_t() - t;
 }
 
 /* ---- transport + platform callbacks ---- */
@@ -449,7 +531,16 @@ static int t_recv_cmd(void *ctx, char *buf, unsigned max)
 	(void)ctx;
 	if (bg_quit)
 		return FB_EOF;
-	return usb_dwc3_cmd_poll(buf, max);
+	proses_selesai(0);	/* back to waiting for commands with a transfer still open: it broke off */
+	if (!uk_tunggu)
+		uk_tunggu = uk_jam();
+	int r = usb_dwc3_cmd_poll(buf, max);
+	if (r > 0) {
+		uk.laptop += uk_jam() - uk_tunggu;
+		uk_tunggu = 0;
+		uk.perintah++;
+	}
+	return r;
 }
 
 static int t_send(void *ctx, const char *buf, unsigned len)
@@ -465,22 +556,70 @@ static void usb_idle(void)
 
 static int t_recv_data(void *ctx, uint8_t *dst, uint64_t len)
 {
+	int kartu = g_fb->dl_want > DAFTAR_BESAR;
+
 	(void)ctx;
-	return usb_dwc3_bulk_out(dst, len, usb_idle);
+	if (kartu && !g_fb->dl_got)
+		proses_mulai(PR_TERIMA, len, g_fb->label);
+	uint64_t t = uk_jam();
+	int r = usb_dwc3_bulk_out(dst, len, usb_idle);
+	uk.usb += uk_jam() - t;
+	if (r > 0)
+		uk.b_usb += (uint64_t)r;
+	if (kartu && r > 0 && (uint64_t)r <= len) {
+		if (!g_fb->dl_got && !pr.umum && r >= 8 && starts((const char *)dst, "ANDROID!"))
+			pr_nama(pr.nama, "image boot ", g_fb->label);
+		proses_maju((uint64_t)r);
+		if ((uint64_t)r == len)
+			proses_selesai(1);
+	}
+	return r;
 }
+
+static int staged_diam;	/* what upload sends is a table of fingerprints: not part of the job on the card */
 
 static int t_send_data(void *ctx, const uint8_t *src, uint64_t len)
 {
 	(void)ctx;
-	return usb_dwc3_bulk_in_dma(src, len, usb_idle);
+	int r = 0;
+	uint64_t t = uk_jam();
+
+	/* in pieces, for the bar; whole USB packets, so the host sees one transfer */
+	up_len = len;
+	if (!staged_diam)
+		proses_mulai(PR_KIRIM, len, pr_staged);
+	for (up_done = 0; !r && up_done < len;) {
+		uint64_t n = len - up_done > 1u << 20 ? 1u << 20 : len - up_done;
+		r = usb_dwc3_bulk_in_dma(src + up_done, n, usb_idle);
+		up_done += n;
+		if (!r)
+			uk.b_usb += n;
+		if (!r && !staged_diam)
+			proses_maju(n);
+	}
+	if (!r)
+		status_move();
+	up_len = 0;
+	uk.usb += uk_jam() - t;
+	proses_selesai(!r);
+	if (bg_step && bg_status.kind == FB_ST_RUN) {
+		t = uk_t();
+		bg_step(BG_STATUS);
+		uk.layar += uk_t() - t;
+	}
+	return r;
 }
 
 static void p_idle(void *ctx, struct fb *fb)
 {
 	(void)ctx;
 	(void)fb;
+	if (bg_status.kind == FB_ST_RUN && ms_now() - st_t_ms > STATUS_LOST_MS)
+		status_set(FB_ST_FAIL, -1, -1, "Laptop berhenti memberi kabar");
 	if (bg_step) {
+		uint64_t t = uk_t();
 		int r = bg_step(BG_POLL);
+		uk.jaga += uk_t() - t;
 		if (r == BG_QUIT)
 			bg_quit = 1;
 		else if (r == BG_FASTBOOT)
@@ -662,6 +801,145 @@ static const struct stor_part *st_part(const char *name, const char **why)
 	return *why ? 0 : stor_find(&g_stor, name, why);
 }
 
+/* ---- the info and log pages of the charging screen ---- */
+
+struct bg_info bg_info;
+
+static uint32_t le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* The image in `boot`: the name in its header, and the SHA-256 that out/versi/SHA256SUMS lists. */
+static const char *info_boot(void)
+{
+	const char *why;
+	const struct stor_part *p = st_part("boot", &why);
+	const uint8_t *h = g_stor.scratch;
+	struct sb bn = { bg_info.name, 0, sizeof bg_info.name }, bh = { bg_info.hash, 0, sizeof bg_info.hash };
+	uint8_t sum[32];
+
+	if (!p)
+		return why;
+	g_stor.fill_len = 0;
+	if ((why = g_stor.bd.read(g_stor.bd.ctx, p->lun, p->first, 1, g_stor.scratch)))
+		return why;
+	uint64_t k = le32(h + 8), r = le32(h + 16), len = 4096 + ((k + 4095) & ~4095UL) + ((r + 4095) & ~4095UL);
+	if (!starts((const char *)h, "ANDROID!") || le32(h + 36) != 4096 || len > p->nblk * STOR_BLK)
+		return "bukan image boot";
+	for (int i = 48; i < 64 && h[i] >= ' ' && h[i] <= '~'; i++)
+		bn.d[bn.n++] = (char)h[i];
+	bn.d[bn.n] = 0;
+	if (!bn.n)
+		sb_str(&bn, "tanpa nama (image lama)");
+	if ((why = stor_sha256(&g_stor, p, len, sum)))
+		return why;
+	sb_hex(&bh, (uint32_t)sum[0] << 24 | (uint32_t)sum[1] << 16 | (uint32_t)sum[2] << 8 | sum[3]);
+	sb_str(&bh, "  ");
+	sb_mib(&bh, len);
+	sb_str(&bh, " MiB");
+	return 0;
+}
+
+/*
+ * The kernel keeps its console in the last 1 + 1024 blocks of userdata (patch 0047, tools/bergamota-log.py): a header, then a ring.
+ * Shows the end of it, from the panic on if there is one. Without a panic, neighbours that start alike are shown once, the newest.
+ */
+#define RING		(4UL << 20)
+#define TAIL		(256UL << 10)
+static const char *info_log(void)
+{
+	const char *why;
+	const struct stor_part *p = st_part("userdata", &why);
+	uint8_t *b = g_stor.scratch;
+	struct sb bl = { bg_info.last, 0, sizeof bg_info.last };
+
+	if (!p)
+		return why;
+	if (p->nblk < 1 + RING / STOR_BLK)
+		return "userdata terlalu kecil";
+	uint64_t at = p->first + p->nblk - RING / STOR_BLK;	/* the ring's first block */
+	if ((why = g_stor.bd.read(g_stor.bd.ctx, p->lun, at - 1, 1, b)))
+		return why;
+	uint64_t total = le32(b + 16) | (uint64_t)le32(b + 20) << 32;
+	if (!starts((const char *)b, "SWEETLOG") || le32(b + 12) != RING || !total)
+		return "belum ada log";
+	/* whole blocks up to the one the log ends in; the ring may wrap in between */
+	uint64_t last = (total - 1) / STOR_BLK, first = last >= TAIL / STOR_BLK ? last - TAIL / STOR_BLK + 1 : 0;
+	for (uint64_t i = first, n; i <= last; i += n) {
+		uint64_t r = i % (RING / STOR_BLK);
+		n = last - i + 1;
+		if (n > RING / STOR_BLK - r)
+			n = RING / STOR_BLK - r;
+		if ((why = g_stor.bd.read(g_stor.bd.ctx, p->lun, at + r, n, b + (i - first) * STOR_BLK)))
+			return why;
+	}
+	int end = (int)(total - first * STOR_BLK), panic = -1, off = 0;
+	b[end] = 0;		/* the scratch area is far bigger than TAIL */
+	for (int i = 0; i < end; i++) {
+		if (b[i] == 'p' && starts((const char *)b + i, "panic(cpu"))
+			panic = i;
+		if ((b[i] == 'M' && starts((const char *)b + i, "MACH Reboot")) || (b[i] == 'C' && starts((const char *)b + i, "CPU halted")))
+			off = i;
+	}
+	bg_info.alert = panic >= 0;
+	bg_info.show = panic >= 0 || !off || end - off >= 128;
+	sb_str(&bl, panic >= 0 ? "PANIC, lihat log" : bg_info.show ? "terputus tanpa tanda mati" : "dimatikan dengan benar");
+	/* backwards from the end, or from a screenful after the panic */
+	int n = BG_LOG_ROWS, e = end, rows = 0;
+	if (panic >= 0)
+		for (e = panic; e < end; e++)
+			if (b[e] == '\n' && ++rows == BG_LOG_ROWS)
+				break;
+	while (n && e > (panic >= 0 ? panic : 0)) {
+		int s = e, len, same = 0;
+		while (s && b[s - 1] != '\n')
+			s--;
+		len = e - s;
+		e = s - 1;
+		if (len && b[s + len - 1] == '\r')
+			len--;
+		if (!len)
+			continue;
+		if (panic < 0 && starts((const char *)b + s, "[System Event]"))
+			continue;		/* launchd prints these twice; the other line has the date */
+		if (panic < 0 && n < BG_LOG_ROWS)
+			while (same < 24 && same < len && (char)b[s + same] == bg_info.log[n][same])
+				same++;
+		if (same == 24)
+			continue;
+		n--;
+		for (int i = 0; i < BG_LOG_COLS; i++)
+			bg_info.log[n][i] = i >= len ? 0 : b[s + i] < ' ' || b[s + i] > '~' ? '.' : (char)b[s + i];
+	}
+	bg_info.nlog = BG_LOG_ROWS - n;
+	for (int i = 0; n && i < bg_info.nlog; i++)
+		for (int j = 0; j <= BG_LOG_COLS; j++)
+			bg_info.log[i][j] = bg_info.log[n + i][j];
+	return 0;
+}
+
+int bergamota_info(void)
+{
+	const char *why;
+
+	/* with step gone, waiting for the storage would draw the fastboot screen */
+	if (!bg_step || !scratch_base)
+		return 0;
+	bg_info.name[0] = bg_info.hash[0] = bg_info.last[0] = 0;
+	bg_info.alert = bg_info.show = bg_info.nlog = 0;
+	if ((why = info_boot())) {
+		struct sb b = { bg_info.name, 0, sizeof bg_info.name };
+		sb_str(&b, why);
+	}
+	if ((why = info_log())) {
+		struct sb b = { bg_info.last, 0, sizeof bg_info.last };
+		bg_info.nlog = bg_info.show = 0;
+		sb_str(&b, why);
+	}
+	return 1;
+}
+
 static uint64_t fl_t0_ms;
 
 static const char *p_flash_begin(void *ctx, const char *name, const uint8_t *img, uint64_t img_len, uint64_t total)
@@ -753,6 +1031,8 @@ static const char *p_part_hash(void *ctx, const char *name, uint64_t off, uint64
 	/* the table is written with CPU stores into memory USB will DMA from: no stale dirty line may remain there */
 	dc_flush(out, (len + bs - 1) / bs * STOR_HASH_LEN);
 	last_summary[0] = 0;
+	pr_nama(pr_staged, "sidik jari ", name);
+	staged_diam = 0;
 	uint64_t t0 = ms_now();
 	const char *e = stor_hash(&g_stor, p, off, len, bs, out);
 	if (!e && g_fb) {
@@ -766,6 +1046,27 @@ static const char *p_part_hash(void *ctx, const char *name, uint64_t off, uint64
 	}
 	return e;
 }
+
+static const char *p_part_read(void *ctx, const char *name, uint64_t off, uint64_t len, uint8_t *out)
+{
+	const char *why;
+	const struct stor_part *p = st_part(name, &why);
+
+	(void)ctx;
+	if (!p)
+		return why;
+	staged_diam = 0;
+	uint64_t t = uk_jam();
+	why = stor_read(&g_stor, p, off, len, out);
+	uk.ufs += uk_jam() - t;
+	if (!why) {
+		uk.b_ufs += len;
+		pr_dibaca(name, out);
+	}
+	return why;
+}
+
+#include "daftar.h"
 
 static const char *p_part_selftest(void *ctx, const char *name)
 {
@@ -958,6 +1259,7 @@ const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op))
 	const char *smmu_opt = cmdline_opt(dtb, "bergamota.smmu=");
 	int use_smmu = !(smmu_opt && *smmu_opt == '0');
 
+	uk.mulai = uk_t();
 	ui_start_ms = ms_now();
 	con_str("USB", "starting controller...");
 	int rc = usb_dwc3_init(use_smmu);
@@ -985,13 +1287,16 @@ const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op))
 	pl.flash_end = p_flash_end;
 	pl.part_erase = p_part_erase;
 	pl.part_hash = p_part_hash;
+	pl.part_read = p_part_read;
 	pl.set_verify = p_set_verify;
 	pl.part_selftest = p_part_selftest;
 	pl.set_ufs_depth = p_set_ufs_depth;
 	pl.gpt_info = p_gpt_info;
 	pl.usb_speed = p_usb_speed;
 	pl.charger = p_charger;
+	pl.status = p_status;
 	pl.draw = pl_draw;
+	pl.oem = p_oem_6;
 	fb_init(&fb, &tr, &pl);
 	g_fb = &fb;
 	ui_last_ms = ms_now();

@@ -545,6 +545,11 @@ void enxerto_charger_raw(char *buf, unsigned n)
 		sb_str(&b, "unavailable");
 		return;
 	}
+	if (cs.b.dc_valid && cs.b.dc >= 0) {	/* battery, 0.1 C; first, so a full buffer never cuts it short */
+		sb_str(&b, "t=");
+		sb_u(&b, (unsigned)cs.b.dc);
+		sb_str(&b, " ");
+	}
 	sb_str(&b, "st=");
 	sb_hex2(&b, s->st1);
 	sb_str(&b, "/");

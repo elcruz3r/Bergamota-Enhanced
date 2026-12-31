@@ -14,6 +14,8 @@
 #include "loader.h"
 #include "bergamota.h"
 #include "charge_mode.h"
+#include "menu.h"
+#include "pmic.h"
 #include "charger.h"
 #include "usb_power.h"
 #include "ufs.h"
@@ -389,7 +391,8 @@ void enxerto_main(uint64_t dtb)
 	 * Shows the charging screen until Power is held ~2 s, then the normal flow below continues.
 	 * Without the flag this is one cmdline scan and nothing else.
 	 */
-	if (charge_wanted(dtb)) {
+	int charge = charge_wanted(dtb);
+	if (charge) {
 		stage = "charge";
 		charge_run(dtb);
 	}
@@ -409,6 +412,15 @@ void enxerto_main(uint64_t dtb)
 		con_str("FASTBOOT", fwhy);
 		con_str("NEXT", "legacy loader/diagnostics in 30 s");
 		delay_ms(30000);
+	}
+
+	/* Volume Up held while the vendor's logo shows: the menu. One register read on a normal boot. */
+	if (!charge && pmic_volup()) {
+		delay_ms(40);
+		if (pmic_volup()) {
+			stage = "menu";
+			menu_run(dtb);
+		}
 	}
 
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */

@@ -22,7 +22,7 @@
 #define WORD_Y		205
 #define SUB_Y		350
 #define BOOT_SHARE	NF_BOOT
-#define STATUS_Y	400		/* failures only */
+#define STATUS_Y	400		/* the stage, or why it failed */
 #define PORTRAIT_W	1000
 #define PORTRAIT_X	((FB_W - PORTRAIT_W) / 2)
 #define NUM_LIFT	150
@@ -63,6 +63,7 @@ void bootui_init(volatile uint32_t *scratch, uint64_t (*now_ms)(void))
 	num_y = FB_H - art_portrait_h(PORTRAIT_W) - NUM_LIFT;
 	bootui_scene(PORTRAIT_X, PORTRAIT_W, num_x, NUM_LIFT, num);
 	art_text_centered(ART_MONO30, SUB_Y, STAGE_MUTED, num == ART_NUM_18 ? "iOS 18 / " DEVICE_NAME : "iOS 26 / " DEVICE_NAME);
+	art_text_centered(ART_MONO30, STATUS_Y, ID_PAPER, "Memuat iOS");
 	if (scratch) {
 		trans_show(fb, (const uint32_t *)scratch, (struct tr_work *)((uintptr_t)scratch + TR_BYTES), now_ms);
 		for (unsigned i = 0; i < TR_ROOM / 8; i++)	/* the kernel's memory goes back empty */
@@ -83,6 +84,9 @@ void bootui_progress(unsigned permille, const char *s)
 {
 	(void)s;
 	unsigned now = permille * BOOT_SHARE / 1000;
+	if (permille >= 1000 && filled < BOOT_SHARE)	/* the loader's last call, right before it jumps; stays until iOS draws */
+		status(ID_PAPER, "Menyalakan iOS");
+	now -= now % 10;	/* every step reads the numerals back from the slow panel memory: 10 steps, not 90 */
 	if (now <= filled)
 		return;
 	nf_fill(con_fb, FB_STRIDE / 4, num_x, num_x + art_image_w(art_ios_numerals()), num_y, num_y + art_image_h(art_ios_numerals()), filled, now);

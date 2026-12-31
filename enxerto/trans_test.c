@@ -8,6 +8,7 @@
 #include "fbui.h"
 #include "charge.h"
 #include "artdraw.h"
+#include "host_stub.h"
 #include "trans.h"
 static uint32_t fb[FB_W * FB_H] __attribute__((aligned(16))), next[TR_BYTES / 4] __attribute__((aligned(16))), guard[4]; static struct tr_work room[1]; static uint64_t clk, last;
 static void frame(void) { static unsigned char o[540 * 1123 * 3]; unsigned char *p = o;

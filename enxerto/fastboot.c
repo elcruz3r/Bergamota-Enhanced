@@ -578,6 +578,58 @@ static void fb_oem_hash(struct fb *fb, const char *a)
 	}
 }
 
+/*
+ * oem read:<boot|userdata>:<offset>:<length>   (hex, multiples of 4096, at most the download buffer)
+ * Stages what the storage holds; `upload` (fastboot get_staged FILE) returns it. Its own, shorter allowlist: the name must be
+ * exactly one of these two. The partitions with the phone's identity (modemst1/2, fsg, persist) are neither here nor in storage.c.
+ */
+static void fb_oem_read(struct fb *fb, const char *a)
+{
+	const struct fb_platform *p = fb->p;
+	const char *name, *e, *end;
+	uint64_t off, len, psize = 0;
+	char buf[24] = { 'n', '=' };
+
+	fb->staged_len = 0;
+	if (fb_starts(a, "boot:")) {
+		name = "boot";
+		a += 5;
+	} else if (fb_starts(a, "userdata:")) {
+		name = "userdata";
+		a += 9;
+	} else {
+		fb_resp(fb, "FAIL", "read not allowed (only boot, userdata)");
+		return;
+	}
+	if (!fb_parse_hex64(a, &off, &end) || *end != ':' || !fb_parse_hex64(end + 1, &len, &end) || *end) {
+		fb_resp(fb, "FAIL", "usage: oem read:<part>:<off>:<len> (hex)");
+		return;
+	}
+	if (!p->part_info || !p->part_read) {
+		fb_resp(fb, "FAIL", "no storage");
+		return;
+	}
+	if ((e = p->part_info(p->ctx, name, &psize))) {
+		fb_resp(fb, "FAIL", e);
+		return;
+	}
+	if (((off | len) & 4095) || !len || off > psize || len > psize - off || len > p->dl_max) {
+		fb_resp(fb, "FAIL", "bad range");
+		return;
+	}
+	fb->dl_len = 0;		/* the data overwrites the download buffer */
+	fb_op_begin(fb, FB_OP_HASH, name, len);
+	e = p->part_read(p->ctx, name, off, len, p->dl_buf);
+	fb_op_end(fb);
+	if (e) {
+		fb_resp(fb, "FAIL", e);
+		return;
+	}
+	fb->staged_len = len;
+	fb_hex(buf + 2, len, 1);
+	fb_resp(fb, "OKAY", buf);
+}
+
 /* upload: DATA<len>, the staged bytes, OKAY. Returns 0 or FB_LINK_LOST / FB_EOF. */
 static int fb_upload(struct fb *fb)
 {
@@ -611,10 +663,72 @@ static int fb_label_ok(const char *s)
 	return 1;
 }
 
+/* 0..1000, decimal; returns what follows, or 0 */
+static const char *fb_permille(const char *a, int *v)
+{
+	const char *s = a;
+
+	for (*v = 0; *a >= '0' && *a <= '9' && a - s < 4; a++)
+		*v = *v * 10 + (*a - '0');
+	return a == s || *v > 1000 ? 0 : a;
+}
+
+/*
+ * oem status:<run|ok|fail|off>:<permille|from-to|->:<text>
+ * Only for the screen. from-to: the next oem read and its upload move the bar from one to the other. "-": no number.
+ * The text has 1 to 40 characters, space to '~'.
+ */
+static void fb_oem_status(struct fb *fb, const char *a)
+{
+	int kind, lo = -1, hi = -1;
+	unsigned n = 0;
+
+	if (fb_starts(a, "run:")) {
+		kind = FB_ST_RUN;
+		a += 4;
+	} else if (fb_starts(a, "ok:")) {
+		kind = FB_ST_OK;
+		a += 3;
+	} else if (fb_starts(a, "fail:")) {
+		kind = FB_ST_FAIL;
+		a += 5;
+	} else if (fb_eq(a, "off")) {
+		fb->p->status(fb->p->ctx, FB_ST_NONE, -1, -1, "");
+		fb_resp(fb, "OKAY", "");
+		return;
+	} else {
+		goto bad;
+	}
+	if (*a == '-') {
+		a++;
+	} else {
+		if (!(a = fb_permille(a, &lo)))
+			goto bad;
+		hi = lo;
+		if (*a == '-' && !(a = fb_permille(a + 1, &hi)))
+			goto bad;
+	}
+	if (*a++ != ':' || hi < lo)
+		goto bad;
+	while (a[n] >= ' ' && a[n] <= '~')
+		n++;
+	if (a[n] || !n || n >= FB_ST_TEXT)
+		goto bad;
+	fb->p->status(fb->p->ctx, kind, lo, hi, a);
+	fb_resp(fb, "OKAY", "");
+	return;
+bad:
+	fb_resp(fb, "FAIL", "usage: oem status:<run|ok|fail|off>:<0-1000|->:<text>");
+}
+
 static void fb_oem(struct fb *fb, const char *a)
 {
 	if (fb_starts(a, "hash:")) {
 		fb_oem_hash(fb, a + 5);
+	} else if (fb_starts(a, "read:")) {
+		fb_oem_read(fb, a + 5);
+	} else if (fb_starts(a, "status:") && fb->p->status) {
+		fb_oem_status(fb, a + 7);
 	} else if (fb_starts(a, "label:")) {
 		int ok = fb_label_ok(a + 6);
 		if (ok)
@@ -646,7 +760,8 @@ static void fb_oem(struct fb *fb, const char *a)
 			fb->p->gpt_info(fb->p->ctx, fb);
 		fb_resp(fb, "OKAY", "");
 	} else {
-		fb_resp(fb, "FAIL", "unknown oem command");
+		const char *e = fb->p->oem ? fb->p->oem(fb->p->ctx, fb, a) : 0;
+		fb_resp(fb, e && !*e ? "OKAY" : "FAIL", e ? e : "unknown oem command");
 	}
 }
 

@@ -11,6 +11,7 @@
 #include "charge_mode.h"
 #include "charger.h"
 #include "console.h"
+#include "fastboot.h"
 #include "fbui.h"
 #include "fdt.h"
 #include "pmic.h"
@@ -20,6 +21,7 @@
 #define POLL_MS		40
 #define BATT_MS		2000
 #define IDLE_MS		20000
+#define PAGE_IDLE_MS	60000		/* the info and log pages are there to be read */
 #define HOLD_MS		2000
 #define OFF_MS		120000		/* no cable and no key for this long: switch the phone off, the screen would drain the battery */
 #define BLACK		0xff000000U
@@ -171,6 +173,7 @@ static enum charge_link link_now(void)
 
 static uintptr_t g_dtb;
 static int drawn;
+static int page;	/* 0 = charging, 1 = info, 2 = log */
 static unsigned drawn_soc;
 static enum charge_state drawn_state;
 
@@ -178,6 +181,11 @@ static void draw_screen(void)
 {
 	charge_ui_redraw(&view);
 	draw_diag();
+}
+
+static void draw_page(void)
+{
+	charge_ui_page(&view, page);
 }
 
 static void draw_black(void)
@@ -188,6 +196,7 @@ static void draw_black(void)
 /* The whole screen in one go; the small texts alone are quick enough to draw in place. */
 static void redraw(void)
 {
+	page = 0;
 	bergamota_compose(g_dtb, draw_screen);
 	drawn = 1;
 	drawn_soc = view.soc;
@@ -200,6 +209,8 @@ static void refresh(void)
 	charge_view_from(&view, &batt);
 	view.cpu_dc_valid = cpu_temp(&view.cpu_dc);
 	view.link = link_now();
+	if (page)
+		return;
 	if (screen_on || !pixel_blank) {
 		if (!drawn || view.soc != drawn_soc || view.state != drawn_state) {
 			redraw();
@@ -247,6 +258,8 @@ static void blank(void)
 			uint16_t z[2] = { 0, 0 };
 			if (pmic_wled_set(z))
 				have_wled = 0;
+			else
+				(void)pmic_wled_power(0);	/* refused: dim at level 0, as before */
 		}
 		if (!have_wled) {
 			/* put back what we found before falling back to black pixels */
@@ -265,8 +278,10 @@ static void wake(void)
 	if (pixel_blank) {
 		pixel_blank = 0;
 		redraw();
-	} else if (have_wled && pmic_wled_set(wled_on)) {
-		have_wled = 0;
+	} else {
+		/* a screen that stays dark is the worst outcome: three tries, like the kernel */
+		for (int i = 0; i < 3 && (pmic_wled_set(wled_on) || pmic_wled_power(1)); i++)
+			;
 	}
 	screen_on = 1;
 }
@@ -303,6 +318,31 @@ static uint64_t last_poll, last_batt, last_input, last_cable, pw_t0;
 static unsigned raw_prev, stable, pw, vd;
 static unsigned held = PMIC_KEY_POWER | PMIC_KEY_VOLDN;	/* down since before this screen: not a press until released */
 static int pw_woke, keys_ok, key_errs, no_keys_told;
+static int key_dark, proc_was;	/* switched off with the key; the last bg_status.kind */
+
+static int up_n = 2;		/* samples in a row with Volume Up down; it counts at the second, once per press */
+
+/* Volume Up: charging -> info -> (log, unless iOS shut down by itself) -> charging. Apart from the other keys, so that a bad reading of it cannot disturb them. */
+static void volup_step(uint64_t t)
+{
+	if (!pmic_volup()) {
+		up_n = 0;
+		return;
+	}
+	if (up_n >= 2 || ++up_n < 2)
+		return;
+	last_input = t;
+	if (!screen_on)
+		wake();
+	else if (bg_status.kind == FB_ST_RUN)
+		return;			/* the laptop's job keeps the screen */
+	else if (page == 2 || (page && !bg_info.show))
+		redraw();
+	else if (page || bergamota_info()) {
+		page++;
+		bergamota_compose(g_dtb, draw_page);
+	}
+}
 
 /* One pass, at most every POLL_MS and without waiting: USB is served between two calls (bergamota.h). */
 static int charge_step(int op)
@@ -314,9 +354,23 @@ static int charge_step(int op)
 			wake();
 		return BG_STAY;
 	}
+	if (op == BG_STATUS) {
+		/* a new job lights a screen that went dark by itself, never one the user switched off */
+		if (bg_status.kind == FB_ST_RUN && proc_was != FB_ST_RUN && !screen_on && !key_dark)
+			wake();
+		proc_was = bg_status.kind;
+		if (page && (screen_on || !pixel_blank))
+			redraw();
+		if (screen_on)
+			last_input = t;
+		if (screen_on || !pixel_blank)
+			charge_ui_update(&view);
+		return BG_STAY;
+	}
 	if (t - last_poll < POLL_MS)
 		return BG_STAY;
 	last_poll = t;
+	volup_step(t);
 
 	/* keys: a new state counts after two equal samples (40 ms) */
 	unsigned raw = pmic_keys();
@@ -345,8 +399,12 @@ static int charge_step(int op)
 					wake();
 			} else if (!npw && pw) {	/* power released */
 				last_input = t;
-				if (t - pw_t0 < HOLD_MS && !pw_woke && screen_on)
+				if (t - pw_t0 < HOLD_MS && !pw_woke && screen_on) {
 					blank();
+					key_dark = 1;
+					if (bg_status.kind != FB_ST_RUN)
+						bg_status.kind = FB_ST_NONE;	/* the result was seen */
+				}
 			}
 			if (nvd && !vd) {		/* volume down pressed */
 				last_input = t;
@@ -372,8 +430,10 @@ static int charge_step(int op)
 		enxerto_charger_tick(0);
 		refresh();
 	}
-	if (screen_on && keys_ok && t - last_input >= IDLE_MS)
+	if (screen_on && keys_ok && t - last_input >= (page ? PAGE_IDLE_MS : IDLE_MS) && bg_status.kind != FB_ST_RUN) {
 		blank();
+		key_dark = 0;
+	}
 	if (!batt.valid || batt.usb_present || link_now() == CHARGE_LINK_UP)
 		last_cable = t;
 	if (t - last_cable >= OFF_MS && t - last_input >= OFF_MS) {
@@ -407,5 +467,7 @@ void charge_run(uintptr_t dtb)
 				last_input = ms_now();
 			}
 	}
+	if (have_wled)
+		wake();		/* iOS drives the backlight only when it finds it lit */
 	con_window(0, 0);
 }

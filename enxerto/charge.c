@@ -3,8 +3,10 @@
  * the state of charge as its giant numerals; everything below the 128 px notch area of the 1080-wide a8r8g8b8 FB.
  */
 #include "artdraw.h"
+#include "bergamota.h"
 #include "charge.h"
 #include "console.h"
+#include "fastboot.h"
 #include "fbui.h"
 
 #define PORTRAIT_W	1000			/* smaller than fastboot's: the percentage stays clear of the hair */
@@ -31,13 +33,14 @@
 #define NOTICE_Y	(CARD_Y + CARD_H + 14)
 #define HINT_Y		(FB_H - 150)
 #define DIAG_Y		(FB_H - 96)
+#define INFO_HINT_Y	(FB_H - 50)		/* below everything the screen had before */
 
 #define STR_MAX		96
 
 static int cur_valid;			/* numerals/pill/bar/status cache valid */
 static unsigned cur_soc;
 static enum charge_state cur_state;
-static int cur_avail, cur_low, cur_segs;
+static int cur_avail, cur_low, cur_segs, cur_red, cur_proc;
 static char cur_status[STR_MAX], cur_card[3][STR_MAX], cur_notice[STR_MAX], cur_diag[2][STR_MAX];
 static uint32_t cur_notice_fg, cur_card_color[3];
 
@@ -111,17 +114,23 @@ static void numerals(const char *digits, int avail, unsigned soc, uint32_t lit)
 	art_big(x, NUM_Y, NUM_GAP, DIGIT_DIM, digits, NUM_Y, full);
 	art_big(x, NUM_Y, NUM_GAP, lit, digits, full, NUM_Y + h);
 	if (with_pct)
-		art_image(ART_PCT, x + dw + PCT_GAP, NUM_Y + 8, ID_PAPER);
+		art_image(ART_PCT, x + dw + PCT_GAP, NUM_Y + 8, lit == DIGIT_DIM ? lit : ID_PAPER);
 	art_stage_front(PORTRAIT_W, NUM_Y, NUM_Y + h);
 }
 
 /* The state on the pill, on its band of plain ground. */
-static void pill(enum charge_state st, int low)
+static void pill(enum charge_state st, int low, int proc)
 {
 	int h = art_pill_h();
 
 	art_ground(0, STAGE_PILL_Y, FB_W, h);
-	if (st == CHARGE_CHARGING)
+	if (proc == FB_ST_RUN)
+		art_pill(FB_W / 2, STAGE_PILL_Y, ID_LEAF, ID_PAPER, "BEKERJA");
+	else if (proc == FB_ST_OK)
+		art_pill(FB_W / 2, STAGE_PILL_Y, ID_LIME, ID_INK, "BERHASIL");
+	else if (proc)
+		art_pill(FB_W / 2, STAGE_PILL_Y, ID_ALERT, ID_PAPER, "GAGAL");
+	else if (st == CHARGE_CHARGING)
 		art_pill(FB_W / 2, STAGE_PILL_Y, ID_LEAF, ID_PAPER, "CHARGING");
 	else if (st == CHARGE_FULL)
 		art_pill(FB_W / 2, STAGE_PILL_Y, ID_LIME, ID_INK, "CHARGED");
@@ -134,10 +143,14 @@ static void pill(enum charge_state st, int low)
 }
 
 /* 20 segments of 5 %, lit in lime (alert red when low and not charging). */
-static void bar(int lit, int low)
+static void bar(int lit, int low, int dari)
 {
-	con_rect(IN_X - 8, BAR_Y, IN_W + 16, SEG_H, ID_INK);
-	for (int i = 0; i < SEGS; i++)
+	/* dari > 0: only the segments that light up now; the whole bar is dear while data moves */
+	if (!dari)
+		con_rect(IN_X - 8, BAR_Y, IN_W + 16, SEG_H, ID_INK);
+	else
+		con_rect(SEG_X + dari * (SEG_W + SEG_GAP), BAR_Y, (lit - dari) * (SEG_W + SEG_GAP), SEG_H, ID_INK);
+	for (int i = dari; i < (dari ? lit : SEGS); i++)
 		art_rrect(SEG_X + i * (SEG_W + SEG_GAP), BAR_Y, SEG_W, SEG_H, 6,
 			  i < lit ? (low ? STAGE_ALERT : ID_LIME) : STAGE_TRACK);
 }
@@ -165,9 +178,11 @@ static void hints(void)
 
 void charge_ui_init(void)
 {
+	proses_ui_ulang();
 	art_ground(0, 0, FB_W, FB_H);
 	art_stage_front(PORTRAIT_W, 0, FB_H);
 	hints();
+	art_text_centered(ART_MONO22, INFO_HINT_Y, STAGE_MUTED, "Vol + info");
 	cur_valid = 0;
 	cur_status[0] = cur_notice[0] = 0;
 	cur_diag[0][0] = cur_diag[1][0] = 0;
@@ -182,8 +197,9 @@ void charge_ui_splash(void)
 {
 	charge_ui_init();
 	con_rect(0, HINT_Y, FB_W, art_text_h(ART_MONO22), ID_INK);
-	pill(CHARGE_CHARGING, 0);
-	bar(0, 0);
+	con_rect(0, INFO_HINT_Y, FB_W, art_text_h(ART_MONO22), ID_INK);
+	pill(CHARGE_CHARGING, 0, 0);
+	bar(0, 0, 0);
 	art_text_centered(ART_MONO30, STATUS_Y, ID_PAPER, "Charging");
 }
 
@@ -227,7 +243,7 @@ static void temp_card(int i, const char *label, int valid, int dc, int warm, int
 
 void charge_ui_update(const struct charge_view *v)
 {
-	char digits[8], status[STR_MAX], volt[12], amp[12];
+	char digits[8], status[STR_MAX], volt[12], amp[12], step[64];
 	struct sb bd = { digits, 0, sizeof digits }, bs = { status, 0, sizeof status };
 	struct sb bv = { volt, 0, sizeof volt }, ba = { amp, 0, sizeof amp };
 	const char *parts[3];
@@ -264,19 +280,40 @@ void charge_ui_update(const struct charge_view *v)
 		parts[np++] = "Battery info unavailable";
 		scol = STAGE_MUTED;
 	}
+	/* while the laptop works on the phone: its step and progress in place of the battery's line and bar */
+	int proc = bg_status.kind, red = proc ? proc == FB_ST_FAIL : low;
+	if (proc) {
+		struct sb bp = { step, 0, sizeof step };
+		int pm = bg_status.permille;
+
+		step[0] = 0;
+		sb_str(&bp, bg_status.text);
+		if (proc == FB_ST_RUN && pm >= 0) {
+			sb_str(&bp, " ");
+			sb_u(&bp, (unsigned)pm / 10);
+			sb_str(&bp, "%");
+		}
+		parts[0] = step;
+		np = 1;
+		if (pm < 0)
+			pm = proses_permille();
+		segs = proc != FB_ST_RUN ? SEGS : pm < 0 ? 0 : pm * SEGS / 1000;
+		scol = red ? STAGE_ALERT : ID_PAPER;
+	}
 	for (int i = 0; i < np; i++) {
 		if (i)
 			sb_str(&bs, "|");
 		sb_str(&bs, parts[i]);
 	}
 
-	if (!cur_valid || soc != cur_soc || avail != cur_avail || low != cur_low)
-		numerals(digits, avail, soc, low ? STAGE_ALERT : ID_LIME);
-	if (!cur_valid || v->state != cur_state || low != cur_low)
-		pill(v->state, low);
-	if (!cur_valid || segs != cur_segs || low != cur_low)
-		bar(segs, low);
-	if (!cur_valid || !same(status, cur_status) || low != cur_low) {
+	/* the battery goes grey during a job, so that its percentage is not taken for the job's */
+	if (!cur_valid || soc != cur_soc || avail != cur_avail || low != cur_low || !proc != !cur_proc)
+		numerals(digits, avail, soc, proc ? DIGIT_DIM : low ? STAGE_ALERT : ID_LIME);
+	if (!cur_valid || v->state != cur_state || low != cur_low || proc != cur_proc)
+		pill(v->state, low, proc);
+	if (!cur_valid || segs != cur_segs || red != cur_red)
+		bar(segs, red, cur_valid && red == cur_red && segs > cur_segs ? cur_segs : 0);
+	if (!cur_valid || !same(status, cur_status) || red != cur_red) {
 		con_rect(0, STATUS_Y, FB_W, art_text_h(ART_MONO30), ID_INK);
 		parts_line(STATUS_Y, ART_MONO30, scol, parts, np);
 		copy(cur_status, status);
@@ -285,12 +322,79 @@ void charge_ui_update(const struct charge_view *v)
 	temp_card(1, "CPU", v->cpu_dc_valid, v->cpu_dc, 650, 800);
 	card(2, "FASTBOOT", v->link == CHARGE_LINK_UP ? "Connected" : v->link == CHARGE_LINK_WAITING ? "Waiting" : "Off",
 	     v->link == CHARGE_LINK_UP ? ID_LIME : STAGE_MUTED, 1);
+	proses_ui(PORTRAIT_W, proc);
 	cur_soc = soc;
 	cur_state = v->state;
 	cur_avail = avail;
 	cur_low = low;
 	cur_segs = segs;
+	cur_red = red;
+	cur_proc = proc;
 	cur_valid = 1;
+}
+
+/* ---- the info and log pages ---- */
+
+#define PAGE_X		40
+#define PAGE_Y		180
+#define LOG_ROW_H	36
+#define ROW_Y		440
+#define ROW_H		196
+#define ROW_CARD_H	168
+
+static void info_row(int i, const char *label, const char *value, uint32_t color)
+{
+	int y = ROW_Y + i * ROW_H;
+
+	art_rrect(SEG_X, y, FB_W - 2 * SEG_X, ROW_CARD_H, 14, CARD_BG);
+	art_text(ART_MONO22, SEG_X + 40, y + 36, STAGE_MUTED, label);
+	art_text(ART_MONO30, SEG_X + 40, y + 84, color, value);
+}
+
+void charge_ui_page(const struct charge_view *v, int page)
+{
+	char batt[48];
+	struct sb b = { batt, 0, sizeof batt };
+
+	proses_ui_ulang();
+	if (page == 1) {
+		art_ground(0, 0, FB_W, FB_H);
+		art_dissolve(STAGE_PANEL_Y, STAGE_DISSOLVE_H, ID_INK, 0, FB_H);
+		con_rect(0, STAGE_PANEL_Y + STAGE_DISSOLVE_H, FB_W, FB_H - STAGE_PANEL_Y - STAGE_DISSOLVE_H, ID_INK);
+		art_image(ART_WORDMARK, (FB_W - art_image_w(ART_WORDMARK)) / 2, STAGE_WORD_Y, ID_PAPER);
+		art_pill(FB_W / 2, STAGE_PILL_Y, ID_LEAF, ID_PAPER, "INFO");
+		info_row(0, "TERPASANG DI BOOT", bg_info.name, ID_LIME);
+		info_row(1, "SHA-256 (8 HURUF PERTAMA) DAN UKURAN", bg_info.hash[0] ? bg_info.hash : "--", ID_PAPER);
+		info_row(2, "iOS TERAKHIR KALI", bg_info.last, bg_info.alert ? STAGE_ALERT : ID_PAPER);
+		batt[0] = 0;
+		if (v->state == CHARGE_UNAVAILABLE) {
+			sb_str(&b, "--");
+		} else {
+			sb_u(&b, v->soc);
+			sb_str(&b, "%  ");
+			sb_u(&b, v->mv / 1000);
+			sb_str(&b, ".");
+			sb_u(&b, v->mv % 1000 / 100);
+			sb_u(&b, v->mv / 10 % 10);
+			sb_str(&b, " V");
+			if (v->dc_valid && v->dc >= 0) {
+				sb_str(&b, "  ");
+				sb_u(&b, (unsigned)v->dc / 10);
+				sb_str(&b, ".");
+				sb_u(&b, (unsigned)v->dc % 10);
+				sb_str(&b, " C");
+			}
+		}
+		info_row(3, "BATERAI SAAT HALAMAN INI DIBUKA", batt, ID_PAPER);
+		info_row(4, "BOOTLOADER YANG SEDANG JALAN", "Bergamota BOOTUI-6", ID_PAPER);
+	} else {
+		con_rect(0, 0, FB_W, FB_H, ID_INK);
+		art_pill(FB_W / 2, PAGE_Y, ID_LEAF, ID_PAPER, "LOG iOS TERAKHIR");
+		for (int i = 0; i < bg_info.nlog; i++)
+			art_text(ART_MONO22, PAGE_X, PAGE_Y + 90 + i * LOG_ROW_H, bg_info.alert && !i ? STAGE_ALERT : ID_PAPER, bg_info.log[i]);
+	}
+	hints();
+	art_text_centered(ART_MONO22, INFO_HINT_Y, STAGE_MUTED, page == 1 && bg_info.show ? "Vol + log" : "Vol + kembali");
 }
 
 void charge_ui_notice(const char *s, uint32_t fg)

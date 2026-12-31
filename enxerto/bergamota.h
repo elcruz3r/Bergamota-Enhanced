@@ -13,7 +13,29 @@ int bergamota_wanted(uintptr_t dtb);
  * step != 0: serve behind another screen. step(BG_POLL) runs whenever USB is idle and must return quickly; the fastboot
  * screen takes over (after step(BG_LEAVE)) once the host downloads, writes, boots or reboots. BG_QUIT ends it: returns 0.
  */
-enum { BG_POLL, BG_LEAVE };		/* step argument */
+enum { BG_POLL, BG_LEAVE, BG_STATUS };	/* step argument; BG_STATUS: bg_status changed, draw it */
+/* What the laptop says it is doing (oem status, fastboot.h). kind FB_ST_*, permille < 0: no number. */
+struct bg_status {
+	int kind, permille;
+	char text[48];
+};
+extern struct bg_status bg_status;
+/* The card with what moves over the cable (proses.h): permille of the bytes or -1; draw it or take it away; the screen was painted anew. */
+int proses_permille(void);
+void proses_ui(int portrait_w, int show);
+void proses_ui_ulang(void);
+/* What Volume Up shows on the charging screen, read from storage when it is pressed: never on the way to iOS, never written. */
+#define BG_LOG_ROWS	50
+#define BG_LOG_COLS	71
+struct bg_info {
+	char name[40], hash[40], last[40];	/* the image in `boot`; how iOS's last run ended */
+	int alert;				/* it ended in a panic */
+	int show;				/* it did not shut down by itself (panic, hang, power cut): only then the log page opens */
+	int nlog;
+	char log[BG_LOG_ROWS][BG_LOG_COLS + 1];	/* the end of iOS's kernel log, oldest first */
+};
+extern struct bg_info bg_info;
+int bergamota_info(void);			/* 0: not now (fastboot is not running behind the screen) */
 enum { BG_STAY, BG_QUIT, BG_FASTBOOT };	/* step result */
 const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op));
 

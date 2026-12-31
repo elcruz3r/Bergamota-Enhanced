@@ -12,6 +12,7 @@
 #include "fbui.h"
 #include "charge.h"
 #include "artdraw.h"
+#include "host_stub.h"
 
 static uint32_t host_fb[FB_H * FB_STRIDE / 4], host_back[2 * 0xa00000 / 4], host_two[FB_H * FB_STRIDE / 4];
 
