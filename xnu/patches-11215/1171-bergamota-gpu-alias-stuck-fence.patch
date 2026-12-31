@@ -1,0 +1,56 @@
+1171: GPU: leave IOSurface's own mapping alone, and see a hang that is waited for in pieces
+
+releaseGem() called unmap() on a mapping that an ordinary surface shares with its IOSurface client, which took the memory from the whole task; seen once
+as a backboardd crash with a test driver. Only a wrapped surface's private alias is unmapped now.
+A fence that does not pass within the limit now counts as a hang even when each single wait is shorter than a second. The recovery was seen to work once
+on a real hang (kernel log: RECOVERY 1/3); what hangs the GPU is not known.
+
+--- a/iokit/Kernel/arm/BergamotaAdreno.cpp
++++ b/iokit/Kernel/arm/BergamotaAdreno.cpp
+@@ -354,6 +354,24 @@
+  * A wait that runs into WAIT_PATIENCE_MS (or its own limit when that is longer than 1 s)
+  * declares the GPU lost: nothing is recovered, nothing more is submitted.
+  */
++/* A wait for fence, begun at began, timed out at now: has some fence been waited for, in however many waits, for cap? GPU lock held. */
++static bool
++fence_stuck(uint32_t fence, uint64_t began, uint64_t now, uint64_t cap)
++{
++	static uint32_t stuck;
++	static uint64_t since;
++
++	if (stuck == 0 || bergamota_gpu_fence_done(stuck)) {
++		stuck = fence;
++		since = began;
++	}
++	if (now - since < cap) {
++		return false;
++	}
++	stuck = 0;
++	return true;
++}
++
+ bool
+ BergamotaAdrenoUserClient::waitFence(uint32_t fence, uint64_t ns)
+ {
+@@ -386,7 +404,7 @@
+ 				reported = fence;
+ 				bergamota_gpu_report("wait timed out");
+ 			}
+-			if (ns >= NSEC_PER_SEC && waited >= cap) {
++			if (fence_stuck(fence, began, began + waited, cap) || (ns >= NSEC_PER_SEC && waited >= cap)) {
+ 				bergamota_gpu_mark_lost();
+ 			}
+ 			return false;
+@@ -433,7 +451,11 @@
+ 		 * is valid only while this BO holds the surface, whose prepare() keeps the pages wired. unmap() removes the
+ 		 * range from the task now; the map object then drops the physical descriptor it owns.
+ 		 */
+-		g->alias->unmap();
++		/* An ordinary surface's alias is the very IOMemoryMap its IOSurface client holds (copyCompatible): unmap() took it from
++		 * the whole task (backboardd crash 29.12). release() unmaps with the last holder. */
++		if (g->surface != NULL && g->surface->wrapped) {
++			g->alias->unmap();
++		}
+ 		g->alias->release();
+ 		g->alias = NULL;
+ 	}

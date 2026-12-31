@@ -1,0 +1,84 @@
+1173: motion sensors stop two seconds after the screen goes dark
+
+100 events a second cost backboardd 5 % of a core with the screen off. The light and proximity sensors keep running. The sensors need bergamotasensors=3,
+bergamotaslpisee=1 and bergamotaslpikeep=1; without the last one the sensor DSP is switched off after about a minute.
+
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -12245,8 +12245,10 @@
+ 	unsigned msgs, inds, rsp, bad;
+ 	unsigned nstats, stat_s;
+ 	uint64_t t_rd, no_rd_since;
+-	bool parked, park_ok;
++	bool parked, park_ok, dark;
++	uint64_t t_dark;
+ } see;
++extern int bergamota_fb_dark(void);     /* iokit/Kernel/arm/BergamotaFramebuffer.cpp */
+ 
+ /* ---- integer float helpers */
+ static int64_t
+@@ -12972,6 +12974,29 @@
+ 		break;
+ 	}
+ 	case SEE_RUN:
++		/* screen off for 2 s: nobody uses motion, and 100 events/s cost 5 % of a core in backboardd. Not raise-to-wake: it needs them. */
++		if (!see.park_ok || !bergamota_fb_dark()) {
++			see.t_dark = 0;
++		} else if (!see.t_dark) {
++			see.t_dark = now;
++		}
++		if (see.dark != (see.t_dark && now > see.t_dark + 2000)) {
++			see.dark = !see.dark;
++			for (unsigned i = 0; i < SEE_N; i++) {
++				struct see_sensor *s = &see_s[i];
++				if (see.dark && s->continuous && s->enabled) {
++					uint8_t pb[96];
++					(void)see_send_pb(pb, pb_creq(pb, s->lo, s->hi, 10, NULL, 0));
++					s->enabled = false;
++					s->parked = true;
++				} else if (!see.dark && s->continuous && s->parked && !see.parked) {
++					s->parked = false;
++					s->events = 0;
++					see_send_enable(s);
++				}
++			}
++			printf("BERGAMOTA SLPI: see: screen %s: motion sensors %s\n", see.dark ? "off" : "on", see.dark ? "stopped" : "running");
++		}
+ 		/* nobody reads /dev/bergamota-sensors (bridge gone, screen off and it closed it): stop the sensors, restart them
+ 		 * when a reader is back. Only in keep mode, where this is the long-running service. */
+ 		if (see.park_ok && now >= see.t_rd + 1000) {
+@@ -12997,7 +13022,7 @@
+ 				if (see.parked) {
+ 					see.parked = false;
+ 					for (unsigned i = 0; i < SEE_N; i++) {
+-						if (see_s[i].parked) {
++						if (see_s[i].parked && !(see.dark && see_s[i].continuous)) {
+ 							see_s[i].parked = false;
+ 							see_s[i].events = 0;
+ 							see_send_enable(&see_s[i]);
+@@ -13131,7 +13156,7 @@
+ 			next = ms_now_ms() + 100;
+ 			sl_poll();
+ 		}
+-		wl_sleep(see.on && see.phase == SEE_RUN ? 10 : see.on ? 2 : 1);    /* streaming: 10 ms is plenty (110 events/s) */
++		wl_sleep(see.dark ? 50 : see.on && see.phase == SEE_RUN ? 10 : see.on ? 2 : 1);    /* streaming: 10 ms is plenty (110 events/s) */
+ 	}
+ 	if (!sl.fatal) {
+ 		see_stop();
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -2963,6 +2963,14 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++/* 1 while iOS has the screen off (bsd/dev/beryllium_wlan.c stops the motion sensors then) */
++extern "C" int
++bergamota_fb_dark(void)
++{
++	AppleCLCD *fb = __atomic_load_n(&bergamota_fb_shot_fb, __ATOMIC_ACQUIRE);
++	return fb != NULL && fb->fPowerOff;
++}
++
+ /*
+  * kern.bergamota_bl (bergamota_spmi.c). -1: the WLED level in force, or -1 without one. 0..1000: the slider, squared so equal steps look
+  * equal, onto 40..4095: never off (that is RequestPowerChange's), never above the panel's qcom,mdss-dsi-bl-max-level (0xfff).

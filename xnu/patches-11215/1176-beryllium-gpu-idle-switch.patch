@@ -1,0 +1,185 @@
+1176: GPU idle sleep can be switched while running
+
+kern.bergamota_gpuidle: milliseconds without work before the GPU sleeps, 0 = never (the same as bergamotagpuidle=). With 2000 the phone used about 0.11 W
+less with the screen off, measured on USB power. kern.bergamota_bangun counts the passes of the polling drivers (Bluetooth, Wi-Fi, USB, GPU).
+kern.bergamota_hemat=1 lets those drivers nap longer while idle; no saving could be measured, so it stays 0.
+
+--- a/bsd/dev/bergamota_a630.c
++++ b/bsd/dev/bergamota_a630.c
+@@ -332,6 +332,19 @@
+ static uint32_t a630_input_ms = 300;    /* bergamotagpuinputms=MS: hold after the last touch event */
+ static uint32_t a630_input_events;      /* touch events accepted by the hook (rate-limited) */
+ static uint32_t a630_input_votes;       /* level votes made because of the input floor */
++int bergamota_hemat = 0;                /* DAYA-2: 1 = longer naps while nothing happens, 0 = the old periods */
++unsigned bergamota_bangun[4];           /* loop passes since boot: Bluetooth, Wi-Fi, USB, GPU */
++SYSCTL_INT(_kern, OID_AUTO, bergamota_hemat, CTLFLAG_RW | CTLFLAG_LOCKED, &bergamota_hemat, 0, "1: polling drivers nap longer while idle, 0: old periods");
++static int
++bangun_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char b[96];
++	snprintf(b, sizeof(b), "hemat=%d bt=%u wifi=%u usb=%u gpu=%u", bergamota_hemat, bergamota_bangun[0], bergamota_bangun[1], bergamota_bangun[2],
++	    bergamota_bangun[3]);
++	return sysctl_handle_string(oidp, b, sizeof(b), req);
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_bangun, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, bangun_sysctl, "A", "passes of the polling driver loops");
+ static int a630_pm_chan;                /* the PM thread's sleep channel; the hook wakes it on the first event of a burst */
+ static void *gmu_fw;                    /* kept for warm re-boots (stage 8 only) */
+ static size_t gmu_fw_size;
+@@ -3497,6 +3510,7 @@
+ 		gmu_oob_clear(OOB_BOOT_SLUMBER);
+ 		gpu_wr(gmu, GMU_PWR_COL_KEEPALIVE, 1);
+ 		a630_awake = true;
++		thread_wakeup((event_t)&a630_pm_chan);  /* the governor naps 100 ms in slumber */
+ 		a630_resumes++;
+ 		a630_last_active = mach_absolute_time();
+ 	}
+@@ -3878,6 +3892,26 @@
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, bergamota_perf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, a630_perf_sysctl, "I",
+     "1143: 0 low power (no GPU boost floor), 1 full performance (boost floor, DDR max once with bergamotaddrmax=2)");
++static int
++a630_idle_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = (int)a630_idle_ms, err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (v < 0 || v > 600000) {
++		return EINVAL;
++	}
++	bergamota_gpu_lock();
++	a630_idle_ms = (uint32_t)v;
++	if (v == 0 && a630_dev.ready && !a630_dev.lost && !a630_awake) {
++		(void)gpu_resume();                     /* "never sleep" also means now */
++	}
++	bergamota_gpu_unlock();
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_gpuidle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, a630_idle_sysctl, "I", "GPU slumber after this many idle ms, 0: never");
+ SYSCTL_PROC(_kern, OID_AUTO, bergamota_gpu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, bergamota_gpu_sysctl, "A",
+     "Adreno 630 metrics: key=value line (docs/GPU_KERNEL.md)");
+ 
+@@ -3908,7 +3942,8 @@
+ 	(void)arg;
+ 	(void)wr;
+ 	for (;;) {
+-		pm_sleep_ms(a630_gov ? 4 : 20);
++		pm_sleep_ms(bergamota_hemat && a630_dev.ready && !a630_awake ? 100 : a630_gov ? 4 : 20);
++		bergamota_bangun[3]++;
+ 		bergamota_gpu_lock();
+ 		uint64_t now = mach_absolute_time(), dt;
+ 		absolutetime_to_nanoseconds(now - last, &dt);
+--- a/bsd/dev/bergamota_usb.c
++++ b/bsd/dev/bergamota_usb.c
+@@ -1852,13 +1852,20 @@
+ 	}
+ }
+ 
++extern int bergamota_hemat;             /* DAYA-2, bsd/dev/bergamota_a630.c */
++extern unsigned bergamota_bangun[4];
++extern int bergamota_fb_dark(void);
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	uint32_t ticks = 0;
++	uint32_t ticks = 0, watched = 0, stats = 0;     /* ms */
++	uint64_t busy = mach_absolute_time();
+ 	for (;;) {
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
++		bergamota_bangun[2]++;
+ 		if (count) {
++			busy = mach_absolute_time();
+ 			ud_sync(UD_EVT, UD_EVT_SIZE);
+ 			for (uint32_t done = 0; done < count; done += 4) {
+ 				uint32_t ev = *(volatile uint32_t *)(ud.dma + UD_EVT + ud.evt_pos);
+@@ -1873,10 +1880,12 @@
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
+ 		bg_poll();
+-		if ((ticks % 100) == 0) {
++		if (ticks - watched >= 100) {
++			watched = ticks;
+ 			ud_watch();
+ 		}
+-		if ((++ticks % 30000) == 0) {
++		if (ticks - stats >= 30000) {
++			stats = ticks;
+ 			volatile uint32_t *rx = (volatile uint32_t *)(ud.dma + UD_TRB_RX);
+ 			volatile uint32_t *tx = (volatile uint32_t *)(ud.dma + UD_TRB_TX);
+ 			ud_sync(UD_TRB_RX, 0x20);
+@@ -1885,7 +1894,10 @@
+ 			    ud.rx_frames, ud.tx_frames, ud.configured, ud.data_alt, ud.tx_busy, ud.txq_count,
+ 			    rx[2], rx[3], ud.xfer_active[EP_RX], tx[2], tx[3], ud.xfer_active[EP_TX], dwc_rd(DSTS));
+ 		}
+-		ud_sleep_ms(1);
++		/* no event for a second: 5 ms, 20 ms with the screen off; the first event brings 1 ms back */
++		unsigned nap = !bergamota_hemat || ud_ms_since(busy) < 1000 ? 1 : bergamota_fb_dark() ? 20 : 5;
++		ud_sleep_ms(nap);
++		ticks += nap;
+ 	}
+ }
+ 
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -84,6 +84,9 @@
+ extern void bt_hci_rx_service(void);
+ extern void bt_hci_stats_periodic(bool force);
+ extern bool bt_hci_connected(void);
++extern int bergamota_fb_dark(void);     /* iokit/Kernel/arm/BergamotaFramebuffer.cpp */
++extern int bergamota_hemat;             /* DAYA-2, bsd/dev/bergamota_a630.c */
++extern unsigned bergamota_bangun[4];
+ #define WL_PART_READ(p, o, d, l)  bergamota_ufs_read_part((p), (o), (d), (l))
+ #endif
+ 
+@@ -7326,11 +7329,15 @@
+ 	bool settled = wf.state == WS_SCAN_DONE || wf.state == WS_FAILED || wf.state == WS_OFF ||
+ 	    (wf.state == WS_WMI_READY && !ipc.scan) || (wf.state == WS_READY && !ipc.ce);
+ 	bool joining = sta.state != ST_IDLE && sta.state != ST_CONNECTED;
+-	if (moved || tftp_active || wf.pending || !settled || ge->txq_n || joining || sta.req_pending || sta.txq_n ||
+-	    sta.wq_n) {
++	if (tftp_active || wf.pending || !settled || ge->txq_n || joining || sta.req_pending || sta.txq_n || sta.wq_n ||
++	    (moved && !bergamota_hemat)) {
+ 		svc.last_busy_ms = ms_now_ms();
+ 	}
+-	return ms_now_ms() < svc.last_busy_ms + 200;
++	static uint64_t last_msg_ms;
++	if (moved) {
++		last_msg_ms = ms_now_ms();
++	}
++	return ms_now_ms() < svc.last_busy_ms + 200 || ms_now_ms() < last_msg_ms + 10;
+ }
+ 
+ static void
+@@ -7425,6 +7432,7 @@
+ 			}
+ 		}
+ 		svc.loops++;
++		bergamota_bangun[1]++;
+ 		if (hold_s) {
+ 			wl_sleep(1);            /* the test stages: unchanged */
+ 			continue;
+@@ -7440,7 +7448,7 @@
+ 			svc.busy_loops++;
+ 			wl_sleep(1);
+ 		} else {
+-			wl_sleep(sta.state == ST_CONNECTED ? 5 : SVC_IDLE_MS);   /* en0 output wakes the thread at once */
++			wl_sleep(sta.state == ST_CONNECTED && !(bergamota_hemat && bergamota_fb_dark()) ? 5 : SVC_IDLE_MS);   /* en0 output wakes the thread at once */
+ 		}
+ 	}
+ 	printf("BERGAMOTA IPC: %u s: glink %s, IPCRTR %s, qrtr hello %s; %u packets in, %u out; rmtfs %u reads (%llu bytes), "
+@@ -9566,10 +9574,11 @@
+ 		lck_mtx_unlock(&wl_hw_lock);
+ 		bt_hci_rx_service();
+ 		idle = got ? 0 : idle + 1;
++		bergamota_bangun[0]++;
+ 		if (idle < 200) {
+ 			delay(30);
+ 		} else {
+-			wl_sleep_us(bt_hci_connected() ? 300 : 2000);
++			wl_sleep_us(bergamota_hemat && wl.ibs_asleep && !wl.ibs_ack_pending ? 5000 : bt_hci_connected() ? 300 : 2000);
+ 		}
+ 		if (wl_ms() - last_ms >= 10000) {
+ 			last_ms = wl_ms();

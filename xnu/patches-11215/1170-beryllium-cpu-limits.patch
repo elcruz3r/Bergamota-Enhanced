@@ -1,0 +1,195 @@
+1170: send the factory CPU limits to the firmware
+
+Above about 70 C every core ran at exactly half its clock while the performance state did not change: the limits hardware (LMh) was still in the
+firmware's default. bergamotalmh=1 sends the four limiters and the trips of the phone's own device tree (95 C, released at 65 C). Measured with four
+cores busy in one session: 1.3 GHz before, 2.4-2.6 GHz after; at 95 C the hardware still lowers the clock. The phone does get hotter, so the image in
+use also caps the A75 cores at 75 % (bergamotacpufreq_big_max=75), which cost no frames in our test.
+New: kern.bergamota_panas (temperatures and limits, read only), kern.bergamota_cpu_max, kern.bergamota_lmh.
+
+--- a/bsd/dev/bergamota_a630_pas.c
++++ b/bsd/dev/bergamota_a630_pas.c
+@@ -40,6 +40,8 @@
+ bool bergamota_a630_zap_load(void);
+ bool bergamota_a630_zap_shutdown(void);
+ bool bergamota_a630_zap_running(void);
++extern addr64_t kvtophys(vm_offset_t va);
++int bergamota_lmh_factory(void);
+ 
+ #define SCM_SIP                 0x02000000u
+ #define SCM_64                  0x40000000u
+@@ -350,4 +352,52 @@
+ 	}
+ 	return stopped;
+ }
++
++/*
++ * LMH-1: the limits hardware (LMh) of both CPU clusters, set up the way the phone's own kernel does (SCM service 0x13). Without this the firmware's
++ * default stayed in force: from about 70 C every core ran at exactly half its clock, PERF_STATE unchanged. All four limiters (current,
++ * reliability, battery current, thermal) are switched on; the trips are the live DT's lmh-dcvs-0x active-config: 95 C, released at 65 C.
++ * Returns the number of calls the firmware refused.
++ */
++int
++bergamota_lmh_factory(void)
++{
++	/* read by TZ: the 20 byte message, and the arguments that do not fit in x2-x4 (node, version), as Linux qcom_scm-smc.c passes them */
++	static struct { uint32_t msg[16]; uint64_t ext[8]; } b __attribute__((aligned(128)));
++	static const struct { uint32_t fn, reg, val; } step[] = {
++		{ 0x43524e54, 0x454e424c, 1 },          /* CRNT, enable */
++		{ 0x52454c00, 0x454e424c, 1 },          /* REL */
++		{ 0x42434c00, 0x454e424c, 1 },          /* BCL */
++		{ 0x54484d4c, 0x454e424c, 1 },          /* THML */
++		{ 0, 0, 0 },                            /* profile change 1 */
++		{ 0x54484d4c, 0x41524d00, 65000 },      /* arm threshold, mC */
++		{ 0x54484d4c, 0x48494748, 95000 },      /* high */
++		{ 0x54484d4c, 0x4c4f5700, 94500 },      /* low */
++	};
++	int bad = 0;
++
++	for (uint32_t c = 0; c < 2; c++) {
++		for (unsigned i = 0; i < sizeof(step) / sizeof(step[0]); i++) {
++			struct scm_regs in = { { SCM_64 | SCM_SIP | 0x1301u, 1, 1, 0, 0, 0, 0 } }, out;
++			if (step[i].fn) {
++				b.msg[0] = step[i].fn;
++				b.msg[1] = 0;
++				b.msg[2] = step[i].reg;
++				b.msg[3] = 1;
++				b.msg[4] = step[i].val;
++				b.ext[0] = 0x6370302du + (c << 8);      /* "cp0-", "cp1-" */
++				__asm__ volatile ("dsb sy\n dc civac, %0\n dc civac, %1\n dsb sy" :: "r"(b.msg), "r"(b.ext) : "memory");
++				in = (struct scm_regs) { { SCM_64 | SCM_SIP | 0x1310u, 0x15, kvtophys((vm_offset_t)b.msg), 20, 0x44435653,
++				    kvtophys((vm_offset_t)b.ext), 0 } };
++			}
++			bool done = scm_invoke(&in, false, &out);
++			if (!done || (int32_t)out.a[0] != 0) {
++				bad++;
++				printf("BERGAMOTA LMH: cluster%u step %u refused: %d\n", c, i, (int32_t)out.a[0]);
++			}
++		}
++	}
++	printf("BERGAMOTA LMH: factory limits sent, %d refused\n", bad);
++	return bad;
++}
+ #endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+--- a/bsd/dev/bergamota_cpufreq.c
++++ b/bsd/dev/bergamota_cpufreq.c
+@@ -99,15 +99,18 @@
+ #include <machine/machine_routines.h>
+ #include <arm/cpu_topology.h>
+ #include <pexpert/pexpert.h>
++#include <vm/pmap.h>
+ #include "bergamota_board.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+ extern uint64_t bergamota_processor_idle_time(int cpu);
+ extern void bergamota_amp_enable(uint64_t big, uint64_t little, int pri);
+ extern void sched_perfcontrol_update_recommended_cores_reason(uint64_t, processor_reason_t, uint32_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern boolean_t bergamota_cpu_signal_is_enabled(unsigned int cpu);
+ extern void bergamota_gpu_input_boost(uint64_t now);        /* bsd/dev/bergamota_a630.c */
++extern int bergamota_lmh_factory(void);        /* bsd/dev/bergamota_a630_pas.c */
+ void bergamota_cpufreq_max(void);
+ void bergamota_input_boost(void);
+ 
+@@ -115,6 +118,7 @@
+ #define CPUFREQ_FREQ_LUT        0x110u
+ #define CPUFREQ_VOLT_LUT        0x114u
+ #define CPUFREQ_PERF_STATE      0x920u
++#define CPUFREQ_CURRENT_VOTE    0x704u  /* [9:0] the ratio the limiter (LMh) lets through, 19.2 MHz units; qcom-cpufreq-hw */
+ #define CPUFREQ_LUT_ROW         0x20u
+ #define CPUFREQ_WINDOW          0x1400u
+ #define CPUFREQ_LUT_MAX         27u     /* qcom,lut-max-entries in the live DT */
+@@ -172,6 +176,8 @@
+ static int cf_l3_on = 1;                        /* bergamotal3, kern.bergamota_l3 */
+ 
+ static bool cf_started;
++static int cf_lmh = -1;                         /* calls refused by the firmware; -1 = not sent (bergamotalmh=1, kern.bergamota_lmh) */
++static vm_offset_t cf_tsens;                    /* TSENS0 TM, read only: sensors 1-4 A55 cores, 7-10 A75 cores */
+ static int cf_mode = MODE_OFF;
+ static unsigned cf_ncpus;
+ /* 1150: CPUs the scheduler may use (bergamotacores): a derecommended CPU banks no idle time, so it read as 100 % busy
+@@ -615,6 +621,11 @@
+ 	if (cf_amp) {
+ 		cf_amp_setup();
+ 	}
++	int lmh = 0;
++	if (PE_parse_boot_argn("bergamotalmh", &lmh, sizeof(lmh)) && lmh == 1) {
++		cf_lmh = bergamota_lmh_factory();
++	}
++	cf_tsens = ml_io_map_unmappable(0x0c263000u, 0x1000u, VM_WIMG_IO);
+ 	/*
+ 	 * 1021: bergamotacores=MASK makes only those CPUs "recommended" to the scheduler, what the DEVELOPMENT
+ 	 * sysctl kern.sched_update_recommended_cores does with enable_skstb (e.g. 0xf1 = CPU0 + the A75s, so
+@@ -877,3 +888,72 @@
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
++
++/* Hottest valid sensor of [first, first + 3], 0.1 C; -1000 = none. Sn_STATUS 0xa0 + 4n: bit 21 valid, [11:0] signed 0.1 C. */
++static int
++cf_tsens_max(unsigned first)
++{
++	int max = -1000;
++	for (unsigned i = first; cf_tsens && i < first + 4; i++) {
++		uint32_t v = *(volatile uint32_t *)(cf_tsens + 0xa0 + 4 * i);
++		int t = (int)(v & 0xfffu) - ((v & 0x800u) ? 4096 : 0);
++		if ((v & (1u << 21)) && t > max) {
++			max = t;
++		}
++	}
++	return max;
++}
++
++static int
++cf_panas_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[160];
++	uint32_t mhz[2] = { 0, 0 };
++	for (unsigned i = 0; i < 2; i++) {
++		if (cf_dom[i].state == CF_APPLIED) {
++			mhz[i] = (cf_rd(&cf_dom[i], CPUFREQ_CURRENT_VOTE) & 0x3ffu) * 192 / 10;
++		}
++	}
++	snprintf(buf, sizeof(buf), "a55_dc=%d a75_dc=%d a55_limit_mhz=%u a75_limit_mhz=%u a75_req_mhz=%u", cf_tsens_max(1), cf_tsens_max(7),
++	    mhz[0], mhz[1], cf_dom[1].state == CF_APPLIED ? cf_state_khz(&cf_dom[1], cf_rd(&cf_dom[1], CPUFREQ_PERF_STATE)) / 1000 : 0);
++	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_panas, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cf_panas_sysctl, "A",
++    "hottest core per cluster (0.1 C), the clock the firmware's limiter allows, the clock asked for");
++
++static int
++cf_cpu_max_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	struct cf_domain *d = &cf_dom[1];
++	int v = d->percent, err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (v < 10 || v > 100 || d->state != CF_APPLIED || cf_mode != MODE_GOV) {
++		return EINVAL;
++	}
++	d->percent = v;
++	d->cap = d->eff_cap = d->boost_top = d->in_idx = cf_pick(d, v);     /* the governor applies it at its next step */
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_cpu_max, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, cf_cpu_max_sysctl, "I",
++    "A75 ceiling, % of its top clock (bergamotacpufreq_big_max)");
++
++static int
++cf_lmh_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = cf_lmh, err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (v != 1 || cf_lmh >= 0) {
++		return EINVAL;
++	}
++	cf_lmh = bergamota_lmh_factory();
++	return cf_lmh ? EIO : 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_lmh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, cf_lmh_sysctl, "I",
++    "LMH-1: -1 factory CPU limits not sent, else the number of calls the firmware refused; write 1: send them once");

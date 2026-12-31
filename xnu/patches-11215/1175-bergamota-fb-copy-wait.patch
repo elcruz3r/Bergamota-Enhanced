@@ -1,0 +1,83 @@
+1175: SwapEnd waits until the frame before it is copied, not only taken
+
+The copy can first wait for a vsync latch, and CoreAnimation then drew the next frame into the surface being copied: short black flashes, mostly when Maps
+or Notes opened. They are gone. kern.bergamota_fb_copywait=0 brings the old behaviour back.
+
+--- a/bsd/dev/bergamota_fb.c
++++ b/bsd/dev/bergamota_fb.c
+@@ -115,6 +115,11 @@
+ }
+ /* 1027: a swap behind a pending one waits in a second slot instead of holding SwapEnd (BergamotaFramebuffer.cpp); 0 = off */
+ uint32_t bergamota_fb_queue2;
++/* KEDIP-1: SwapEnd waits until the frame before it is copied, not only taken (BergamotaFramebuffer.cpp); 0 = as before */
++uint32_t bergamota_fb_copywait = 1;
++uint64_t bergamota_fb_copywaits;
++SYSCTL_UINT(_kern, OID_AUTO, bergamota_fb_copywait, CTLFLAG_RW | CTLFLAG_LOCKED, &bergamota_fb_copywait, 0, "SwapEnd waits for the copy (KEDIP-1)");
++SYSCTL_QUAD(_kern, OID_AUTO, bergamota_fb_copywaits, CTLFLAG_RD | CTLFLAG_LOCKED, &bergamota_fb_copywaits, "swaps that arrived during a copy (KEDIP-1)");
+ SYSCTL_UINT(_kern, OID_AUTO, bergamota_fb_queue2, CTLFLAG_RW | CTLFLAG_LOCKED, &bergamota_fb_queue2, 0, "second swap slot (1027)");
+ SYSCTL_PROC(_kern, OID_AUTO, bergamota_fb_gate_committed, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     &bergamota_fb_gate_committed, 0, sysctl_bergamota_fb_gate, "Q", "backboardd's async Metal commits (1022)");
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -51,6 +51,11 @@
+ extern "C" int bergamota_smmu_probe_sid(unsigned sid, unsigned level); /* bsd/dev/bergamota_smmu.c, read only */
+ extern "C" void bergamota_fb_stats_publish(const char *text);       /* bsd/dev/bergamota_fb.c: sysctl kern.bergamota_fb */
+ extern "C" int bergamota_fb_hud;
++/* KEDIP-1: 1 from the moment a swap is taken until it is copied. The old test (fDirty) ended at the take, and the copy may first wait
++ * for a vsync latch: CoreAnimation then drew its next frame into the surface being copied, and the panel showed it half drawn. */
++extern "C" uint32_t bergamota_fb_copywait;                                    /* bsd/dev/bergamota_fb.c */
++extern "C" uint64_t bergamota_fb_copywaits;
++static uint32_t bergamota_fb_copying;
+ extern "C" uint32_t bergamota_gpu_fence_snapshot(void);     /* bsd/dev/bergamota_a630.c (0229) */
+ extern "C" bool bergamota_gpu_blit_window(uint64_t pa, uint64_t size);      /* bsd/dev/bergamota_a630.c (0240) */
+ extern "C" uint64_t bergamota_fb_gate_committed, bergamota_fb_gate_submitted;   /* 1022, bsd/dev/bergamota_fb.c */
+@@ -1146,6 +1151,7 @@
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, BERGAMOTA_FB_SWAP_REC_SIZE);
+ 			fb->fDirty = false;
++			__atomic_store_n(&bergamota_fb_copying, 1, __ATOMIC_RELEASE);
+ 			memcpy(taken, fb->fPendHold, sizeof(taken));
+ 			bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 			{
+@@ -1162,6 +1168,7 @@
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+ 		fb->present(rec);
++		__atomic_store_n(&bergamota_fb_copying, 0, __ATOMIC_RELEASE);
+ 		IOFreeData(rec, BERGAMOTA_FB_SWAP_REC_SIZE);
+ 	}
+ 	if (fb->fZc) {
+@@ -1323,10 +1330,12 @@
+ 	}
+ 	memcpy(rec, fb->fPending, BERGAMOTA_FB_SWAP_REC_SIZE);
+ 	fb->fDirty = false;
++	__atomic_store_n(&bergamota_fb_copying, 1, __ATOMIC_RELEASE);
+ 	memcpy(taken, fb->fPendHold, sizeof(taken));
+ 	bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 	IOLockUnlock(fb->fLock);
+ 	fb->present(rec);
++	__atomic_store_n(&bergamota_fb_copying, 0, __ATOMIC_RELEASE);
+ 	IOFreeData(rec, BERGAMOTA_FB_SWAP_REC_SIZE);
+ 	bergamota_hold_release(taken);      /* copied: CA may render into them again */
+ }
+@@ -1567,12 +1576,19 @@
+ 	if (__atomic_load_n(&bergamota_fb_gate_committed, __ATOMIC_ACQUIRE) != 0) {
+ 		uint64_t cap;
+ 		nanoseconds_to_absolutetime((BERGAMOTA_FB_GATE_CAP_MS + 20) * NSEC_PER_MSEC, &cap);
++		bool counted = false;
+ 		for (;;) {
+ 			IOLockLock(fLock);
+ 			/* 1027: with the second slot, wait only while both are full (from the queued swap's arrival) */
+ 			bool q2 = __atomic_load_n(&bergamota_fb_queue2, __ATOMIC_RELAXED) != 0;
++			bool copying = !fDirty && __atomic_load_n(&bergamota_fb_copying, __ATOMIC_ACQUIRE) != 0;
++			if (copying && !counted) {
++				counted = true;
++				bergamota_fb_copywaits++;       /* also with the switch off: how often the old test let a frame through */
++			}
++			copying = copying && __atomic_load_n(&bergamota_fb_copywait, __ATOMIC_RELAXED) != 0;
+ 			bool pending = q2 ? fNextValid && !fPowerOff && mach_absolute_time() - fNextAbs < cap :
+-			    fDirty && !fPowerOff && mach_absolute_time() - fPendAbs < cap;
++			    (fDirty || copying) && !fPowerOff && mach_absolute_time() - fPendAbs < cap;
+ 			IOLockUnlock(fLock);
+ 			if (!pending) {
+ 				break;

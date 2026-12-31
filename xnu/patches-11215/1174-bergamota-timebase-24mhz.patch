@@ -1,0 +1,232 @@
+1174: a 24 MHz timebase, as on an iPhone
+
+iOS has 24 MHz written into many places (audio cycles, for one), while this SoC counts 19.2 MHz: with the audio route in place, video stopped and audio
+queues failed to start. bergamotatb24=1 keeps the kernel's absolute time in 24 MHz ticks (hw + hw/4) and answers a program's own read of the counter from
+the exception vector. Measured: +3 ppm against a PC over 41 s, 27 fps for a 30 fps test video, no change in the drawing load.
+Ported from HakiOS (github.com/oosexgang/hakios-xnu-kernel, kernel/patches/0002-platform-arm64.patch, APSL 2.0).
+
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -768,6 +768,128 @@
+ .endmacro
+ 
+ el0_synchronous_vector_64_long:
++#if !__ARM_KERNEL_PROTECT__
++	/*
++	 * bergamota: a program's own read of the timer, answered at 24 MHz.  The kernel keeps its absolute
++	 * time in 24 MHz ticks, 5/4 of the 19.2 MHz counter, because iOS is written for an iPhone's 24 MHz
++	 * (pexpert/arm/pe_identify_machine.c, osfmk/arm64/machine_routines.c); EL0's access to the counter
++	 * is taken away in CNTKCTL_EL1 then, and every mrs of CNTVCT_EL0, CNTPCT_EL0 or CNTFRQ_EL0 in
++	 * userspace -- mach_absolute_time() in libsyscall and the ~130 copies of it inlined across the
++	 * shared cache -- traps here.  The answer is the same one instruction the kernel's own reads use
++	 * (hw + hw / 4), so it agrees with the commpage's timebase offset and with the kernel to the tick;
++	 * CNTFRQ_EL0 says 24000000.  It is done before anything of the thread is saved: four registers on
++	 * the exception stack, the result into Rt (those four through their slots, the rest through a table
++	 * of moves), ELR past the instruction, eret.  Nothing else is touched: the process's PAC keys are
++	 * still the ones loaded (fleh_dispatch64 swaps them later), interrupts stay masked throughout.
++	 * Anything else, or with without bergamotatb24 (the counter is EL0's own then and never traps), goes on as before.
++	 *
++	 * ESR: EC 0x18 (MSR/MRS trap), IL 1, Op0 3, Op1 3, CRn 14, CRm 0, a read; Op2 0 CNTFRQ, 1 CNTPCT,
++	 * 2 CNTVCT; Rt any.  0xfff1fc1f masks Rt and Op2 out.
++	 */
++	stp		x0, x1, [sp, #-32]!
++	stp		x2, x3, [sp, #16]
++	mrs		x0, ESR_EL1
++	movz	w1, #0xfc1f
++	movk	w1, #0xfff1, lsl #16
++	and		w1, w0, w1
++	movz	w2, #0xf801
++	movk	w2, #0x6230, lsl #16
++	cmp		w1, w2
++	b.ne	Lbergamota_tb_pass
++	ubfx	x1, x0, #17, #3						// Op2
++	cmp		x1, #2
++	b.hi	Lbergamota_tb_pass
++	movz	x2, #0x3600							// CNTFRQ_EL0: 24000000
++	movk	x2, #0x16e, lsl #16
++	cbz		x1, Lbergamota_tb_have
++	mrs		x2, CNTVCT_EL0						// the counter (CNTPCT too: the kernel's time is the virtual one)
++	add		x2, x2, x2, lsr #2					// at 24 MHz
++Lbergamota_tb_have:
++	ubfx	x1, x0, #5, #5						// Rt
++	cmp		x1, #31
++	b.eq	Lbergamota_tb_done						// xzr
++	cmp		x1, #3
++	b.hi	Lbergamota_tb_high
++	str		x2, [sp, x1, lsl #3]				// x0..x3: into its slot, restored below
++	b		Lbergamota_tb_done
++Lbergamota_tb_high:
++	adr		x3, Lbergamota_tb_moves
++	add		x3, x3, x1, lsl #3
++	br		x3
++Lbergamota_tb_moves:								// entry n (8 bytes) moves the answer into xn
++	mov		x0, x2
++	b		Lbergamota_tb_done
++	mov		x1, x2
++	b		Lbergamota_tb_done
++	mov		x2, x2
++	b		Lbergamota_tb_done
++	mov		x3, x2
++	b		Lbergamota_tb_done
++	mov		x4, x2
++	b		Lbergamota_tb_done
++	mov		x5, x2
++	b		Lbergamota_tb_done
++	mov		x6, x2
++	b		Lbergamota_tb_done
++	mov		x7, x2
++	b		Lbergamota_tb_done
++	mov		x8, x2
++	b		Lbergamota_tb_done
++	mov		x9, x2
++	b		Lbergamota_tb_done
++	mov		x10, x2
++	b		Lbergamota_tb_done
++	mov		x11, x2
++	b		Lbergamota_tb_done
++	mov		x12, x2
++	b		Lbergamota_tb_done
++	mov		x13, x2
++	b		Lbergamota_tb_done
++	mov		x14, x2
++	b		Lbergamota_tb_done
++	mov		x15, x2
++	b		Lbergamota_tb_done
++	mov		x16, x2
++	b		Lbergamota_tb_done
++	mov		x17, x2
++	b		Lbergamota_tb_done
++	mov		x18, x2
++	b		Lbergamota_tb_done
++	mov		x19, x2
++	b		Lbergamota_tb_done
++	mov		x20, x2
++	b		Lbergamota_tb_done
++	mov		x21, x2
++	b		Lbergamota_tb_done
++	mov		x22, x2
++	b		Lbergamota_tb_done
++	mov		x23, x2
++	b		Lbergamota_tb_done
++	mov		x24, x2
++	b		Lbergamota_tb_done
++	mov		x25, x2
++	b		Lbergamota_tb_done
++	mov		x26, x2
++	b		Lbergamota_tb_done
++	mov		x27, x2
++	b		Lbergamota_tb_done
++	mov		x28, x2
++	b		Lbergamota_tb_done
++	mov		x29, x2
++	b		Lbergamota_tb_done
++	mov		x30, x2
++	b		Lbergamota_tb_done
++Lbergamota_tb_done:
++	mrs		x0, ELR_EL1
++	add		x0, x0, #4
++	msr		ELR_EL1, x0
++	ldp		x2, x3, [sp, #16]
++	ldp		x0, x1, [sp], #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++Lbergamota_tb_pass:
++	ldp		x2, x3, [sp, #16]
++	ldp		x0, x1, [sp], #32
++#endif /* !__ARM_KERNEL_PROTECT__ */
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2351,6 +2351,14 @@
+ #define KERNEL_TIMEBASE(reg)    reg
+ #endif
+ 
++/* bergamotatb24=1: 24 MHz ticks, floor(5 * hw / 4), the same sum the EL0 vector answers mrs CNTVCT_EL0 with (locore.s) */
++extern bool bergamota_tb24;
++static inline uint64_t
++bergamota_timebase(uint64_t hw)
++{
++	return bergamota_tb24 ? hw + (hw >> 2) : hw;
++}
++
+ /*
+  * Assumes fiq, irq disabled.
+  */
+@@ -2361,6 +2369,9 @@
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
++	if (bergamota_tb24) {
++		dec_value = (uint32_t)(((uint64_t)dec_value * 4 + 4) / 5);      /* the timer counts 19.2 MHz; rounded up: never early */
++	}
+ 
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func(dec_value);
+@@ -2376,7 +2387,7 @@
+ static inline uint64_t
+ speculative_timebase(void)
+ {
+-	return __builtin_arm_rsr64(KERNEL_TIMEBASE("CNTVCT_EL0"));
++	return bergamota_timebase(__builtin_arm_rsr64(KERNEL_TIMEBASE("CNTVCT_EL0")));
+ }
+ 
+ /**
+@@ -2499,6 +2510,9 @@
+ 		dec = (uint32_t)wide_val;
+ 		assert(wide_val == (uint64_t)dec);
+ 	}
++	if (bergamota_tb24 && (int32_t)dec > 0) {
++		dec += dec / 4;
++	}
+ 
+ 	return dec;
+ }
+@@ -2578,7 +2592,8 @@
+ 	 * If the SOC supports it (and it isn't broken), enable
+ 	 * EL0 access to the timebase registers.
+ 	 */
+-	if (user_timebase_type() != USER_TIMEBASE_NONE) {
++	cntkctl &= ~(uint64_t)(CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
++	if (user_timebase_type() != USER_TIMEBASE_NONE && !bergamota_tb24) {
+ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+ 	}
+ 
+@@ -2654,7 +2669,7 @@
+ 	} else {
+ 		events_per_sec = USEC_PER_SEC;
+ 	}
+-	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
++	ticks_per_sec = bergamota_tb24 ? gPEClockFrequencyInfo.dec_clock_rate_hz : gPEClockFrequencyInfo.timebase_frequency_hz;   /* the event stream watches the counter's own bits */
+ 	ticks_per_event = ticks_per_sec / events_per_sec;
+ 
+ 	/* Bit index of next power of two greater than ticks_per_event */
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -25,6 +25,9 @@
+ 
+ static uint32_t pe_arm_init_timer(void *args);
+ 
++/* the kernel's absolute time is 5/4 of the 19.2 MHz counter (bergamotatb24=1) */
++bool bergamota_tb24 = false;
++
+ 
+ /*
+  * pe_identify_machine:
+@@ -146,6 +149,16 @@
+ 		}
+ 	}
+ 
++	/* dec_clock_rate_hz keeps the counter's own rate */
++	if (gPEClockFrequencyInfo.timebase_frequency_hz == 19200000) {
++		uint32_t tb24 = 0;
++		(void)PE_parse_boot_argn("bergamotatb24", &tb24, sizeof(tb24));
++		if (tb24 != 0) {
++			bergamota_tb24 = true;
++			gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;
++		}
++	}
++
+ 	/* Set the num / den pairs form the hz values. */
+ 	gPEClockFrequencyInfo.bus_clock_rate_num = gPEClockFrequencyInfo.bus_clock_rate_hz;
+ 	gPEClockFrequencyInfo.bus_clock_rate_den = 1;
