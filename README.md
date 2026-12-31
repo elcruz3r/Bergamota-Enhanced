@@ -29,7 +29,7 @@ The Poco F1 boots the **unmodified iOS 18.7.8 userland of the iPhone XR** (`iPho
 | --- | --- | --- | --- |
 | 🍋 | **Bergamota** | The macOS control plane. It shows phone status and the live kernel log, builds boot images, and runs the boot and flash queue. A second-screen Control Plane view also handles sideloading and media upload. | [`apps/Bergamota`](apps/Bergamota) |
 | 🌿 | **Enxerto** | The bootloader ("graft"). Qualcomm ABL starts it from the `boot` partition. It inflates the kernel with the MMU on, hands it a device tree and boots it. It also has its own fastboot and an off-mode charging screen with battery and CPU temperature, which a PC can reach over fastboot without pressing buttons. | [`enxerto/`](enxerto) |
-| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus the patches for the Snapdragon 845 hardware, and this copy's own from 1158 on (USB on Windows, storage size, video, brightness, vibration, GPU recovery). It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
+| 🪵 | **Heartwood** | The kernel: Apple's open-source XNU (xnu-11215, the iOS 18 generation) plus the patches for the Snapdragon 845 hardware, and this copy's own from 1158 on (USB on Windows, Bluetooth, CPU limits, a 24 MHz clock, safe power-off, video, brightness, GPU recovery). It is built by GitHub Actions. | [`xnu/patches-11215`](xnu/patches-11215) |
 | 🏴 | **Renegade** | The patcher. It rewrites every arm64e Mach-O and the whole dyld shared cache so they run on a CPU without pointer authentication. It then builds the flashable iOS root image. | [`tools/renegade`](tools/renegade) |
 
 > [!WARNING]
@@ -55,26 +55,27 @@ Qualcomm ABL (stock, unlocked)
 
 ## Status
 
-State of this copy on **one** Poco F1, 29 December 2026:
+State of this copy, tested on **one** Poco F1, 31 December 2026:
 
 > [!CAUTION]
-> **The iOS volume of the test phone was damaged on 29 December 2026.** After a restart `/Applications` could not be read and no app opened: parts of the HFS+ catalog never reached the storage. The cause is not known; it may be the storage driver, a restart or a crash. The volume has no journal. Assume that anything you store in this iOS can be lost. Details: [docs/ENHANCED.md](docs/ENHANCED.md#known-problems).
+> **Anything you store in this iOS can be lost, and anyone with the phone can read it.** The iOS volume of the test phone was damaged on 29 December 2026 and twice more after forced power-offs or crashes. Power-off now empties the storage's write cache, and the volume has a journal. That protects the file system, not the contents of files. There is no passcode and no encryption. Details: [docs/ENHANCED.md](docs/ENHANCED.md#known-problems).
 
 | Area | State |
 | --- | --- |
-| iOS | 18.7.8 (22H352) to the home screen. Settings, Notes, Messages, FaceTime, App Store, TV, Music, Photos, Mail, Calendar and Safari open |
+| iOS | 18.7.8 (22H352) to the home screen. 41 of 42 of Apple's apps tried open without crashing, but the main function of 17 is blocked (App Store, Messages, FaceTime, Weather, …). Safari, Notes, Freeform, Photos with editing, Maps, News, Passwords and screen recording work. Your own apps can be [installed](docs/ENHANCED.md#your-own-apps) |
 | Boot screens | Dark theme, halftone transitions, fade into the lock screen; off-mode charging screen with battery and CPU temperature |
-| CPU | 5 of the 8 cores in use (1× A55, 4× A75), L3 and memory clocks raised. Instead of pointer authentication, the code is rewritten by Renegade |
-| Display | 1080×2246, iOS renders at @3x. Brightness slider works; the panel and backlight are really off at sleep |
-| GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): system UI, Settings icons, wallpaper gallery. Rare hangs, and a small memory leak |
-| Wi-Fi | Works, connects about 90 seconds after boot |
-| Touch / buttons | Touch starts 45 seconds after the kernel, so the first lock screen may not react yet; power and volume keys work |
-| Vibration | Works |
-| Video | H.264 on the CPU, multi-threaded; no hardware decoder yet |
-| Motion, light, proximity, compass | Deliver data in test boots only, not in the normal boot |
+| CPU | All 8 cores, L3 and memory clocks raised, the big cores capped at 75 %. Instead of pointer authentication, the code is rewritten by Renegade |
+| Display | 1080×2246, iOS renders at @3x. Brightness slider works, Auto-Brightness was tried with simulated light only; the panel and backlight are off at sleep. Turning the phone works, but the animation is torn |
+| GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): system UI, Settings icons, wallpapers, Maps, Photos, Freeform, Notes. The home screen swipes at 57 to 60 frames a second. Hung four times so far, cause unknown |
+| Wi-Fi | Works; missing after 2 of 34 starts until the next restart, trigger unknown |
+| Bluetooth | Works with AirPods, including sound; their microphone was not tried |
+| Touch / buttons | Work |
+| Vibration | The motor works, iOS does not use it yet |
+| Video | H.264 on the CPU, multi-threaded, also for screen recording; the hardware decoder works in test images only |
+| Motion, light, proximity, compass | Deliver data to iOS |
 | USB | CDC-ECM Ethernet, **also recognised by Windows**: SSH at `root@192.168.7.2`, live kernel log on UDP 5140 |
-| Battery / heat | Real fuel gauge and charger state. Gets warm: 47 °C under load |
-| **Not working** | Sound, microphone, camera, Bluetooth, phone calls and mobile data, GPS, passcode, screen recording, Files |
+| Battery / heat | Real fuel gauge and charger state. **About 13 % per hour with the screen off** (measured once), cause unknown. Gets hot; iOS always shows 25 °C and does not protect the battery |
+| **Not working** | Camera, flashlight, phone calls, SMS, mobile data, hotspot, the phone's own speakers and microphone, headphone jack, GPS, passcode, App Store, push, iMessage, FaceTime, AirDrop, Files |
 
 ## Getting started
 
@@ -100,7 +101,7 @@ python3 tools/extract-dtb.py backup/boot.img dtb/beryllium --live dtb/beryllium/
 
 Without `--live`, it lists every blob (model, `qcom,msm-id`, `qcom,board-id`) and you choose with `--pick N`. `dtb/` and `backup/` are git-ignored, because they hold your phone's serial and calibration data. Enxerto's `build.sh` reads `dtb/beryllium/dtb`, or takes the path from `DTB=`.
 
-**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have this copy's patches (1158 to 1165):
+**1. Heartwood (the kernel).** The `enhanced` branch builds xnu-11215 (`xnu/patches-11215/`) on GitHub's macOS runners. Fork this repository, enable Actions in your fork, and start the build there. The original project's builds do not have this copy's patches (1158 to 1180):
 
 ```sh
 gh workflow run xnu.yml -R YOUR_NAME/Bergamota-Enhanced -r enhanced
@@ -283,4 +284,4 @@ Not in git: partition backups, device trees, Apple firmware and root images, or 
 
 This is an unofficial copy of [ry-diffusion/Bergamota](https://github.com/ry-diffusion/Bergamota), by Moizes Sousa and the Bergamota contributors; nearly everything here is their work. GPU rendering comes from their [Crimson](https://github.com/ry-diffusion/Crimson).
 
-This started as a fork of [ios-sweet](https://github.com/dipa-studio/ios-sweet) (iOS 16 on the Redmi Note 10 Pro). The iOS 16 days of this port are in [`docs/IOS16_README.md`](docs/IOS16_README.md). It is built on Apple's open-source releases (xnu, IOHIDFamily, libpthread, hfs), [BearSSL](https://bearssl.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) and [ipsw](https://github.com/blacktop/ipsw), the Linux kernel's SDM845 drivers for the hardware details, and [OrangeFox Recovery](https://orangefox.download). The sensor plumbing (`/dev/bergamota-sensors`, the backboardd bridge, `docs/SENSORS.md`) is ported from the Galaxy S20 port **Jesvi iOS** / **HakiOS** (kernel part APSL 2.0, userland MIT), which in turn builds on Scion's S9 sensor work. iOS itself is Apple's and is not distributed here.
+This started as a fork of [ios-sweet](https://github.com/dipa-studio/ios-sweet) (iOS 16 on the Redmi Note 10 Pro). The iOS 16 days of this port are in [`docs/IOS16_README.md`](docs/IOS16_README.md). It is built on Apple's open-source releases (xnu, IOHIDFamily, libpthread, hfs), [BearSSL](https://bearssl.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) and [ipsw](https://github.com/blacktop/ipsw), the Linux kernel's SDM845 drivers for the hardware details, and [OrangeFox Recovery](https://orangefox.download). The 24 MHz timebase (kernel patch 1174) and the audio plug-in are from [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) (APSL 2.0); the plug-in is built from its repository. The sensor plumbing (`/dev/bergamota-sensors`, the backboardd bridge, `docs/SENSORS.md`) is ported from the Galaxy S20 port **Jesvi iOS** / **HakiOS** (kernel part APSL 2.0, userland MIT), which in turn builds on Scion's S9 sensor work. iOS itself is Apple's and is not distributed here.

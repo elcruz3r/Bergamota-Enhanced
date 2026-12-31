@@ -10,7 +10,8 @@ few changes, tested on **one** Poco F1. Report problems with these changes here,
 
 ## What is different
 
-State on 29 December 2026. "In use" means it is installed on the test phone.
+State on 31 December 2026. "In use" means it is installed on the one test phone. "Not proven" means it is installed, but the case it is for has
+not come up since, or was only imitated on a PC.
 
 ### Boot screens (Enxerto)
 
@@ -34,10 +35,33 @@ State on 29 December 2026. "In use" means it is installed on the test phone.
 | 1162 | Video pictures are not reused before they were shown | in use |
 | 1163 | Vibration, brightness, display and backlight really off | in use; needs the boot-args below |
 | 1164 | Boot picture fades into iOS | in use |
-| 1165 | A GPU recovery no longer ends in a kernel panic | in use; a recovery from a real hang was not seen yet |
+| 1165 | A GPU recovery no longer ends in a kernel panic | in use; one real hang was recovered |
+| 1166 | The storage's write cache is emptied at power-off, unmount and sync | in use; files written right before a shutdown survived, twice |
+| 1167 | `networkserviceproxy` no longer keeps 38 % of a core busy (Apple's network agents from xnu-12377) | in use |
+| 1168 | Bluetooth beside Wi-Fi, faster modem start | in use, AirPods play |
+| 1169 | Wi-Fi scan stores the channel the access point announces | in use |
+| 1170 | Factory CPU limits: no more half clock above about 70 C (1.3 to 2.4-2.6 GHz, four cores busy) | in use, A75 cores capped at 75 % |
+| 1171 | GPU memory shared with an IOSurface is left alone; a hang waited for in pieces is noticed | in use |
+| 1172 | Network entitlement for WebKit and others: News articles load | in use |
+| 1173 | Motion sensors stop while the screen is off | in use |
+| 1174 | 24 MHz timebase as on an iPhone: audio and video run together (from HakiOS) | in use |
+| 1175 | No more short black flashes when an app opens | in use |
+| 1176 | GPU sleep after 2 s idle, can be switched while running | in use, about 0.11 W less with the screen off |
+| 1177 | iOS is told there is no passcode; the Passwords app opens | in use; **no lock and no encryption** |
+| 1178 | Volume and power keys no longer press themselves | in use |
+| 1179 | No panic when the clock is set late, and no wrong byte from the PMIC's clock | in use |
+| 1180 | Rare crashes at address 0 in many apps (libobjc needs an atomic load these cores lack) | in use, not proven |
 
-Boot-args of the installed image, on top of the usual ones: `bergamotawlan=5 bergamota80211=3 bergamotawlandelay=30` (Wi-Fi; also needs
-`tools/adt-wlan.py`), `bergamotahaptic=1 bergamotabl=1 bergamotasensors=3`, and `bergamotaddrmax=1` in place of 2 (memory at full speed).
+The patches come from the files the installed kernel was built from. Two parts of that kernel are not here: an unfinished GPS test, which is off, and a
+shorter USB descriptor that 1158 makes unnecessary. The combination published here was compiled file by file, but never linked or started as such.
+
+Boot-args of the installed image, on top of the usual ones:
+
+- Wi-Fi and Bluetooth: `bergamotawlan=5 bergamota80211=3 bergamotawlandelay=30 bergamotabt=1 bergamotabtfast=1 bergamotabtibs=1 bergamotamsspace=0`; they also need `tools/adt-wlan.py`,
+  `tools/adt-bluetooth.py` and Qualcomm's firmware from your own phone.
+- Sensors, brightness, vibration, touch: `bergamotasensors=3 bergamotaslpisee=1 bergamotaslpikeep=1 bergamotabl=1 bergamotahaptic=1 bergamotatouchdelay=20`
+- CPU, GPU, time: `bergamotacores=0xff bergamotalmh=1 bergamotacpufreq_big_max=75 bergamotagpuidle=2000 bergamotatb24=1`, and `bergamotaddrmax=1` in place of 2
+- `serial=1` in place of 3: with 3 a kernel thread kept one core busy all the time.
 
 `xnu/experimental/venus-bringup.patch` starts the hardware video codec's firmware. It decodes nothing and is not in the build.
 
@@ -47,24 +71,51 @@ Boot-args of the installed image, on top of the usual ones: `bergamotawlan=5 ber
 |---|---|---|
 | Services that hang or restart forever are off | `tools/renegade/launchd_quiet.py` | in use; Notes, App Store and Safari open because of it |
 | Apps get their data folders back, or Safari crashes at launch | `tools/bergamotanet/lswadah.m` | in use |
-| Brightness slider (and the sensors, once they are on) | `tools/bergamotanet/bergamota-bridge.c`, linked into `backboardd` | in use |
+| Brightness slider, sensors, Auto-Brightness, crash at start fixed | `tools/bergamotanet/bergamota-bridge.c`, linked into `backboardd`; `mg-ambient-light.py` makes Settings show the switch | in use; Auto-Brightness tried with simulated light only |
+| No black bands in the picture an app opens with | `tools/bergamotanet/snapshot-wait.c`, part of the bridge | in use |
 | Multi-threaded H.264 decoder | `gpu/cpu-video-decoder` (fetches FFmpeg, LGPL) | in use |
+| Screen recording: H.264 encoder on the CPU, and BGRA pictures for `replayd` | `gpu/cpu-video-encoder` (fetches OpenH264, BSD) | in use; 61 s at 32.6 frames a second |
 | Faster video colour conversion in Crimson | `gpu/crimson-yuv` | in use; the patch scripts only fit one libcrimson build |
+| Apps with a GPU open much faster (SpringBoard's GPU start 5.8 to 0.4 s, Freeform 2.8 to 0.25 s, Maps 2.4 to 0.08 s) | `gpu/crimson-patches/turnip-startup.py` | in use |
+| Out of GPU memory, or a lost GPU: the program starts again instead of a broken screen | `gpu/crimson-patches/turnip-oom*.py`, `turnip-device-lost.py` | in use, not proven |
+| Real crash reports from `backboardd`; an app closed quickly keeps its GPU | `gpu/crimson-patches/inject-*.py` | in use; tried with Photos |
+| GPU for Maps, Freeform, Photos and its editor, Notes, screenshots, wallpaper blur | see [Apps with a GPU](#apps-with-a-gpu) | in use; home screen swipe went from 44 to 57-60 frames a second |
+| The Auto button in Photos | `gpu/crimson-patches/photos-auto.py` | in use |
+| Sound route to Bluetooth headphones | `tools/bergamotanet/audio-route.sh` (builds HakiOS's plug-in) | in use with AirPods |
+| Settings survives connected AirPods | `tools/bergamotanet/settings-icons.m`, linked into Settings | in use |
+| HFS+ journal on the root volume | `tools/bergamotanet/bergamotajournal.c` | in use since 30 December |
+| Install your own apps | `tools/sideload` | the original was used for a test app of ours; this English copy passed its PC test only |
 | Volume grown to the whole `userdata`, 64 and 128 GB phones | `tools/bergamotanet/bergamotagrowroot.c` | in use |
 | Settings icons and Metal wallpapers drawn by Crimson | `iconservicesagent`, PosterBoard and six posters linked with Crimson's inject | in use; no files here, they are Apple's programs |
 
 ## Known problems
 
-- **The iOS volume can get damaged.** On 29 December 2026 the test phone stopped opening apps: launchd answered "spawn failed, error 111"
-  because `/Applications` could not be listed. Two catalog nodes were empty and one was half old, half new, so some writes never reached
-  the storage. The kernel had logged `hfs_mark_inconsistent` for hours before. Not known: the cause (storage driver, restarts, kernel
-  panics, or a kernel under test). On a copy of the metadata the catalog could be rebuilt; the phone itself is not repaired yet.
-  Watch the kernel log for that line, and stop using the volume when it appears.
-- The GPU hung once in testing for an unknown reason. Crimson leaks about 12 MB of GPU memory each time an app is opened.
-- The first lock screen after a boot may not react to touch until the touch driver starts. An earlier start is being tested.
-- `networkserviceproxy` keeps about a third of one CPU core busy.
-- No sound, camera, Bluetooth, calls, mobile data or GPS. A passcode cannot be set. Screen recording fails. Files shows nothing.
-- Setup is skipped, and "Erase All Content and Settings" is untested: do not use it.
+- **Your data is at risk.** The iOS volume of the test phone was damaged on 29 December 2026: `/Applications` could not be listed, because parts of the
+  catalog never reached the storage. It was repaired from a PC. The metadata was damaged twice more after a forced power-off or a panic. Since then
+  power-off empties the write cache (1166) and the volume has a journal, which was replayed once after a panic and left the volume clean. The journal
+  protects the file system, **not the contents of files**. Watch the kernel log for `hfs_mark_inconsistent` and stop using the volume when it appears.
+- **Nothing is protected.** No passcode, no encryption; saved passwords can be read by anyone with the phone.
+- **The battery drains with the screen off**, about 13 % per hour (measured once, 100 to 19 % in about six hours, mostly screen off). That is about 1.6
+  to 2 W. The cause is not known. Screen off only turns the light and panel off; the CPU never sleeps deeply.
+- **Wi-Fi is sometimes missing after a start** (2 of 34 starts): the modem's firmware crashes while it starts and is not tried again. Restarting the
+  phone helped. What triggers it is not known.
+- The GPU hung four times so far; the cause is not known. The screen can stay broken until a restart; the automatic recovery is not proven.
+- Turning the phone works, but the animation is torn and shows only 4 to 6 pictures. It has also run out of GPU memory twice (screen frozen for seconds).
+- iOS always shows the battery at 25 C and its thermal control does nothing. The phone gets hot; watch it yourself.
+- Do not read `/dev/rufsroot0` or `/dev/ufsroot0` while iOS runs: the kernel stopped once at such a read.
+- A photo once opened black in Photos; it did not happen again. Notes can lose its GPU when it is closed twice right after opening.
+- 41 of 42 of Apple's apps tried opened without a crash of their own (Measure crashes), but the main function of 17 is blocked, for example App Store
+  ("Cannot Connect"), Weather and Shortcuts. Some background services and widgets crash.
+
+Not working:
+
+- Camera, flashlight, calls, SMS, mobile data, hotspot, the main speaker, the phone's microphone and the headphone jack. The speakers and the
+  flashlight driver were only tried in test images. The microphone of AirPods was not tried.
+- GPS: the engine answers in tests, iOS gets nothing. Vibration: the motor works, iOS does not use it yet.
+- The hardware video decoder decoded H.264 correctly in test images; no app uses it yet.
+- Passcode, push notifications, iMessage, FaceTime, App Store, AirDrop, Siri suggestions. From reading the code, Apple's services refuse a device that
+  is not a real iPhone. Signing in with an Apple ID was not tested.
+- Files shows nothing. Setup is skipped, and "Erase All Content and Settings" is untested: do not use it.
 
 ## Build
 
@@ -92,6 +143,64 @@ cd gpu/cpu-video-decoder && ./unduh-ffmpeg.sh && SDK=$SDK ./bangun-ffmpeg.sh ios
 ```
 
 The decoder goes to `/System/Library/VideoDecoders/ExampleIPB.videodecoder`, an unused slot; delete that file to undo.
+
+### Bridge and small programs
+
+`ld` is the one from [Theos](https://theos.dev)' Linux toolchain; `RENEGADE_LDID` may point at your own `ldid`.
+
+```sh
+cd tools/bergamotanet
+clang -target arm64e-apple-ios16.0 -isysroot $SDK -O2 -c bergamota-bridge.c -o bridge.o
+ld -arch arm64e -platform_version ios 16.0 16.5 -syslibroot $SDK -fixup_chains -lSystem -dylib -lobjc -framework CoreFoundation -framework IOKit \
+  -install_name /usr/local/lib/bergamota-sensorbridge.dylib bridge.o -o bergamota-sensorbridge.dylib
+ldid -S bergamota-sensorbridge.dylib && python3 ../renegade/pacstrip.py --sign bergamota-sensorbridge.dylib   # link it as docs/SENSORS.md says
+clang -target arm64-apple-ios16.0 -isysroot $SDK -O2 -fobjc-arc -fuse-ld=lld -dynamiclib -framework Foundation -lobjc \
+  -install_name /usr/local/lib/settings-icons.dylib settings-icons.m -o settings-icons.dylib && ldid -S settings-icons.dylib
+```
+
+Auto-Brightness also needs the file `/private/var/tmp/bergamota-bl.auto`. `mg-ambient-light.py` changes one answer in the phone's own `com.apple.MobileGestalt.plist`; keep a copy of that file.
+
+### Journal
+
+```sh
+clang -target arm64-apple-ios16.0 -Os -ffreestanding -fno-stack-protector -fno-builtin -c bergamotajournal.c -o journal.o
+ld -static -arch arm64 -platform_version ios 16.0 16.0 -e __start -o bergamotajournal journal.o
+ldid -Sentitlements.plist bergamotajournal      # needs platform-application and com.apple.private.security.no-sandbox
+```
+
+On the phone, as root: `bergamotajournal lihat` shows the state, `nyala` turns the journal on, `mati` off. **Have a backup.** The kernel refuses with
+errno 22 when the catalog is not a whole number of nodes, and `tools/renegade-rs` can write such a catalog (it rounds to blocks). On the test phone the
+catalog was shortened offline by a tool that is not published, because it was made for that one volume.
+
+### Screen recording
+
+```sh
+cd gpu/cpu-video-encoder && ./unduh-openh264.sh && SDK=$SDK ./bangun.sh ios
+python3 ../../tools/renegade/root_tweaks18.py --link-dylib replayd /usr/local/lib/replay-bgra.dylib replayd.new     # replayd: from your own root
+```
+
+`enkoder-cpu.dylib` goes to `/System/Library/VideoEncoders/ExampleIPB.videoencoder` (an unused slot), `replay-bgra.dylib` to `/usr/local/lib/`, and
+`ReplayKit.plist` replaces the one in `/System/Library/FeatureFlags/Domain/` (it only turns HEVC recording off). Keep the two originals.
+Cisco's patent licence for H.264 covers the library Cisco distributes, not one you build.
+
+### Apps with a GPU
+
+`gpu/crimson-patches/build.sh` patches your own Crimson build and makes `poster.dylib`. An app gets a Metal device when its program is linked with it and
+its switch file exists. The programs are Apple's: take them from your own root, keep the originals, and do not share the results.
+
+```sh
+gpu/crimson-patches/build.sh CRIMSON_OUT OUT                          # libturnip, crimson-inject and poster to /usr/local/lib/crimson/
+python3 tools/renegade/root_tweaks18.py --link-dylib Freeform /usr/local/lib/crimson/poster.dylib Freeform.new
+touch /private/var/tmp/crimson.app.com.apple.freeform                 # on the phone; delete it to undo
+```
+
+Used this way: Maps, Freeform, Photos (`com.apple.mobileslideshow`), `ScreenshotServicesService`, `SBRendererService`
+(`com.apple.springboard.SBRendererService`). Notes and the Markup editor use an older variant of the same library.
+
+### Your own apps
+
+`SDK=$SDK tools/sideload/build.sh`, then `tools/sideload/sideload.sh install App.ipa` and `remove App.app`. It refuses App Store downloads, extensions and
+any name or bundle ID that already exists. The older `tools/bergamota-install-ipa.sh` deletes an app of the same name without asking.
 
 Start a new boot image from RAM first (`fastboot boot IMAGE`), and write it to `boot` only when it works.
 To undo: put `launchd.orig` back the same way, and flash your previous boot image.
