@@ -67,14 +67,14 @@ State of this copy, tested on **one** Poco F1, 31 December 2026:
 | CPU | All 8 cores, L3 and memory clocks raised, the big cores capped at 75 %. Instead of pointer authentication, the code is rewritten by Renegade |
 | Display | 1080×2246, iOS renders at @3x. Brightness slider works, Auto-Brightness was tried with simulated light only; the panel and backlight are off at sleep. Turning the phone works, but the animation is torn |
 | GPU | **Adreno 630 through [Crimson](https://github.com/ry-diffusion/Crimson)** (Metal on Mesa Turnip): system UI, Settings icons, wallpapers, Maps, Photos, Freeform, Notes. The home screen swipes at 57 to 60 frames a second. Hung four times so far, cause unknown |
-| Wi-Fi | Works. It was missing after 3 of roughly 40 starts; two causes are handled now, but that is not proven yet. If it is missing, restart |
+| Wi-Fi | Works, joins again by itself after a disconnect, and stays off when switched off. The modem's firmware can still crash while it starts; it is started again then. If Wi-Fi is missing, restart |
 | Bluetooth | Works with AirPods, including sound; their microphone was not tried |
 | Touch / buttons | Work |
 | Vibration | The motor works, iOS does not use it yet |
 | Video | H.264 on the CPU, multi-threaded, also for screen recording; the hardware decoder works in test images only |
 | Motion, light, proximity, compass | Deliver data to iOS |
 | USB | CDC-ECM Ethernet, **also recognised by Windows**: SSH at `root@192.168.7.2`, live kernel log on UDP 5140 |
-| Battery / heat | Real fuel gauge and charger state. **About 13 % per hour with the screen off** (measured once), cause unknown. Gets hot; iOS now gets the real battery temperature, and the kernel charges less from 42 °C and dims the screen from 48 °C. When hot, charging stops at about 80 % and iOS wrongly shows 100 %. An empty battery ends without a proper shutdown |
+| Battery / heat | Real fuel gauge and charger state. **About 13 % per hour with the screen off** (measured once), cause unknown. Gets hot; iOS now gets the real battery temperature, and the kernel charges less from 42 °C and dims the screen from 48 °C. When hot, charging stops at about 80 %. The shutdown on an empty battery was not tried |
 | **Not working** | Camera, flashlight, phone calls, SMS, mobile data, hotspot, the phone's own speakers and microphone, headphone jack, GPS, passcode, App Store, push, iMessage, FaceTime, AirDrop, Files |
 
 ## Getting started

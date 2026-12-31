@@ -56,9 +56,15 @@ not come up since, or was only imitated on a PC.
 | 1183 | A modem that crashes right after its start is started once more | in use; tried with a crash made on purpose |
 | 1184 | A finished power request is no longer taken for a timeout (it cost Wi-Fi and Bluetooth until a restart) | in use, not proven |
 | 1185 | Raw reads and writes of `/dev/rufsroot0` are refused; a read stopped the kernel | in use; files still copy correctly, the refusal itself was not tried on the phone |
+| 1186 | Full means full: no more 100 % at about 80 % when hot; iOS is told when the battery is empty | in use; the first part was seen on the phone, the shutdown was not tried |
+| 1187 | The charge current comes back after a hot battery has cooled down, also when the charger refused writes before | in use, not proven (found in a simulation) |
+| 1188 | 200 ms instead of 20 ms before the modem's memory is handed over; up to two more starts after a crash | in use; tried with two crashes made on purpose |
+| 1189 | Leaving a network no longer crashes the modem; Wi-Fi off in Settings disconnects and stays off | in use, tried on the phone |
+| 1190 | Wi-Fi joins again after an attempt the router left unanswered; a weak 5 GHz network no longer wins over a better 2.4 GHz one | in use; tried with failures made on purpose |
 
 The patches come from the files the installed kernel was built from. Two parts of that kernel are not here: an unfinished GPS test, which is off, and a
-shorter USB descriptor that 1158 makes unnecessary. The combination published here was compiled file by file, but never linked or started as such.
+shorter USB descriptor that 1158 makes unnecessary. The combination published here was compiled file by file, but never linked or started as such. 1186 to 1190 were applied to the files
+of the previous installed kernel and gave exactly the files of the present one.
 
 Boot-args of the installed image, on top of the usual ones:
 
@@ -103,18 +109,18 @@ Boot-args of the installed image, on top of the usual ones:
 - **The battery drains with the screen off**, about 13 % per hour (measured once, 100 to 19 % in about six hours, mostly screen off). That is about 1.6
   to 2 W. The cause is not known. Screen off only turns the light and panel off; the CPU never sleeps deeply.
 - **Wi-Fi was sometimes missing after a start**, in 3 of roughly 40. Two causes were found: the modem's firmware crashed while it started (now started
-  once more, 1183), and a finished power request was taken for a timeout (1184). Too few starts have passed since to say that it is gone. If Wi-Fi is
-  missing, restart the phone.
-- Leaving a Wi-Fi network can crash the modem's firmware, and Wi-Fi then stays away until a restart. Seen once here with a test kernel and once by the
-  original project (`docs/WIFI_IOS26.md`). The published kernel has the same code for changing networks, but there it was not tried. Turning Wi-Fi off
-  does not disconnect it.
+  again up to two times, 1183 and 1188), and a finished power request was taken for a timeout (1184). The phone recovers from such a crash now; that
+  the crash itself is gone is not shown. If Wi-Fi is missing, restart the phone.
+- Wi-Fi came back after every disconnect tried with the present kernel (1189, 1190). A router that drops the phone while data is on its way was not seen
+  since, so that case is not proven.
 - The GPU hung four times so far; the cause is not known. The screen can stay broken until a restart; the automatic recovery is not proven.
 - Turning the phone works, but the animation is torn and shows only 4 to 6 pictures. It has also run out of GPU memory twice (screen frozen for seconds).
 - **The phone gets hot**, 43 to 49 C at the battery in normal use. iOS's own thermal control does nothing here. The kernel now charges less and dims the
   screen when the battery is hot (1182), but it does not slow the CPU or GPU, and it only works while iOS runs: in OrangeFox the battery reached 52 C
   while charging.
-- **The battery percentage can be wrong.** Above 45 C the charger chip lowers its own voltage limit and stops at about 80 %, and iOS then shows 100 %.
-- **An empty battery switches the phone off without a proper shutdown**, because iOS is never told that the battery is critical. Charge it in time.
+- **When hot, charging stops at about 80 %.** Above 45 C the charger chip lowers its own voltage limit; this protects the battery and is left alone. iOS
+  shows the real percentage then (1186).
+- **An empty battery**: iOS is now told in time to shut down in good order (1186), but this was never tried on the phone. Charge it in time.
 - A photo once opened black in Photos; it did not happen again.
 - 41 of 42 of Apple's apps tried opened without a crash of their own (Measure crashes), but the main function of 17 is blocked, for example App Store
   ("Cannot Connect"), Weather and Shortcuts. Some background services and widgets crash.
