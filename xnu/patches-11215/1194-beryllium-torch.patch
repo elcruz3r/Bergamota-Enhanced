@@ -1,0 +1,509 @@
+1194: the two rear flash LEDs as a torch
+
+Boot-arg bergamotatorch: 1 only reads, 2 also allows pulses of up to 1 s, 3 also a steady light (kern.bergamota_torch, 0 to 1000; root or cameracaptured
+only). At most 75 mA for each LED. A lit LED always has the chip's own safety timer running, at most 1.28 s, and the driver restarts it, so the light ends
+by itself when the kernel hangs. It also goes off after 300 s, at 48 C battery temperature, when the chip reports a fault, and at shutdown. The register
+addresses and their order are facts from the phone's Android kernel and device tree; no code was taken from there. Seen on the phone: on, off, brightness
+from the slider, off after 300 s, and the safety timer ending a pulse after 0.3 s. Not seen there: the stops for heat and for a fault. There are only six
+levels of light, so iOS's levels 3 and 4 are the same, and a change shows a little late. iOS's Torch button also needs tools/bergamotanet/torch.m.
+
+--- a/bsd/dev/bergamota_spmi.c
++++ b/bsd/dev/bergamota_spmi.c
+@@ -21,6 +21,7 @@
+ #include <sys/errno.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
+ #include <vm/pmap.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+@@ -28,6 +29,7 @@
+ #include "bergamota_board.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int get_system_inshutdown(void);         /* bsd/kern/kern_shutdown.c */
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+ 
+ #define SP_CORE_PA 0x0c440000u
+@@ -115,6 +117,8 @@
+ }
+ 
+ static int bergamota_spmi_init_locked(void);
++static void tor_init(void);
++static void tor_dark(void);
+ 
+ /*
+  * The battery driver and the framebuffer (WLED fade) both start this from
+@@ -158,6 +162,7 @@
+ 		    arb_version, sp_count);
+ 		return -1;
+ 	}
++	tor_init();
+ 	__atomic_store_n(&sp_ready, true, __ATOMIC_RELEASE);
+ 	printf("BERGAMOTA BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+ 	    arb_version, sp_count);
+@@ -181,8 +186,9 @@
+ 		/* SID 2: SMB2 charger CHGR 0x10 / USBIN 0x13 / MISC 0x16, FG 0x40 / 0x41, RRADC 0x45 (USBIN I and V) */
+ 		allowed = (sid == 2 && (peripheral == 0x10 || peripheral == 0x13 ||
+ 		    peripheral == 0x16 || peripheral == 0x40 || peripheral == 0x41 ||
+-		    peripheral == 0x45 || peripheral == 0x09)) ||     /* 0x09: PMI8998 MISC, the haptic clock trim */
+-		    (sid == 3 && (peripheral == 0xd8 || peripheral == 0xd9 || peripheral == 0xc0)) ||     /* 0xc0: haptics */
++		    peripheral == 0x45 || peripheral == 0x09 ||     /* 0x09: PMI8998 MISC, the haptic clock trim */
++		    peripheral == 0x24)) ||                         /* 0x24: PMI8998 temperature alarm (torch) */
++		    (sid == 3 && (peripheral == 0xd8 || peripheral == 0xd9 || peripheral == 0xc0 || peripheral == 0xd3)) ||     /* 0xc0: haptics, 0xd3: flash LEDs */
+ 		    (sid == 0 && (peripheral == 0x08 || peripheral == 0x60 || peripheral == 0x61));  /* 0x60/0x61: PM8998 RTC, alarm (bergamota_rtc_*) */
+ 	} else {
+ 		allowed = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 ||
+@@ -274,6 +280,51 @@
+ 	       r == 0x70u || r == 0xd0u || r == 0xe3u;
+ }
+ 
++/* TORCH GATE BEGIN (work/senter1/uji.c runs both TORCH blocks on the host) */
++/*
++ * PMI8998 flash LEDs (SID 3, 0xd300), torch only, bergamotatorch=2 or 3. The ceilings are here, below the driver: 75 mA per LED (what
++ * qcom,torch_0/1 ask for in the phone's live.dtb; their limit is 300), software strobe, channels 0 and 1 only, never without the block's
++ * own safety timer. Off is always allowed.
++ */
++#define TOR_CODE_MAX    5u              /* (code + 1) * 12.5 mA */
++static bool sp_torch_ready;             /* write channel mapped during boot: ml_io_map() later can panic */
++static volatile bool sp_torch_writes;
++
++static bool
++sp_torch_ok(unsigned addr, uint8_t v)
++{
++	unsigned r = addr - 0xd300u;
++	if (!sp_torch_ready) {
++		return false;
++	}
++	if ((r == 0x4cu || r == 0x46u) && v == 0) {
++		return true;
++	}
++	if (!sp_torch_writes) {
++		return false;
++	}
++	switch (r) {
++	case 0x40u:             /* safety timer: bit 7 on, (n + 1) * 10 ms */
++	case 0x41u:
++		return (v & 0x80u) != 0;
++	case 0x43u:             /* target current */
++	case 0x44u:
++		return (v & 0x7fu) <= TOR_CODE_MAX;
++	case 0x46u:             /* module enable */
++		return v == 0x80u;
++	case 0x47u:             /* resolution, two bits a channel: 0 = 12.5 mA */
++		return (v & 0x0fu) == 0;
++	case 0x49u:             /* strobe: software */
++	case 0x4au:
++		return (v & 0x07u) == 0;
++	case 0x4cu:             /* channel enable */
++		return v <= 3u;
++	default:
++		return false;
++	}
++}
++/* TORCH GATE END */
++
+ static bool
+ sp_write_allowed(unsigned sid, unsigned addr, unsigned len)
+ {
+@@ -307,6 +358,9 @@
+ 	if ((addr >> 8) == 0xc0u) {
+ 		return sp_haptic_writes && len == 1;    /* value checked by sp_haptic_ok() */
+ 	}
++	if ((addr >> 8) == 0xd3u) {
++		return sp_torch_ready && len == 1;      /* value checked by sp_torch_ok() */
++	}
+ 	switch (addr) {
+ 	case 0xd846u:           /* v44: WLED module enable (AppleCLCD::blSet) */
+ 	case 0xd947u:
+@@ -356,7 +410,8 @@
+ 	static bool told_owner;
+ 
+ 	if (!sp_ready || !data || addr > 0xffffu || !sp_write_allowed(sid, addr, len) ||
+-	    (sid == 3 && (addr >> 8) == 0xc0u && !sp_haptic_ok(addr, data[0]))) {
++	    (sid == 3 && (addr >> 8) == 0xc0u && !sp_haptic_ok(addr, data[0])) ||
++	    (sid == 3 && (addr >> 8) == 0xd3u && !sp_torch_ok(addr, data[0]))) {
+ 		return -1;
+ 	}
+ 	bool got = sp_take();
+@@ -436,6 +491,7 @@
+ bergamota_spmi_atomic(void)
+ {
+ 	sp_atomic = true;
++	tor_dark();
+ }
+ 
+ /*
+@@ -766,6 +822,372 @@
+ SYSCTL_INT(_kern, OID_AUTO, bergamota_haptic_mv, CTLFLAG_RW | CTLFLAG_LOCKED, &hap_mv, 0, "motor voltage, used within 116..2812 mV");
+ SYSCTL_INT(_kern, OID_AUTO, bergamota_haptic_us, CTLFLAG_RW | CTLFLAG_LOCKED, &hap_us, 0, "drive period: 6667 or 4878 us");
+ 
++/* TORCH BEGIN */
++/*
++ * The two rear flash LEDs as a torch. Registers and order: the phone's own Android kernel (qpnp_flash_led_switch_set) and live.dtb
++ * (qcom,leds@d300, qcom,camera-flash@0), see work/senter1/LAPORAN.md. A lit channel always has the block's safety timer running (at most
++ * 1.28 s), so a hang, a panic or a reset ends the light without any software; a longer light restarts the timers, one LED at a time.
++ */
++#define TOR(r)          (0xd300u + (r))
++#define TOR_TIMER_MS    1280
++#define TOR_RESTART_MS  400u            /* each LED every 800 ms */
++#define TOR_PULSE_MAX   1000
++#define TOR_HOLD_MS     300000u
++#define TOR_HOT_C       48              /* battery */
++static int tor_mode;                    /* bergamotatorch: 1 look, 2 pulses, 3 also a steady light */
++static int tor_ma = 25;                 /* kern.bergamota_torch_ma, per LED, used within 12..75 */
++static int tor_timer = TOR_TIMER_MS;    /* kern.bergamota_torch_timer: pulses only, to see the hardware timer work */
++static volatile int tor_level;          /* wanted steady light, 0..1000 */
++static volatile bool tor_lit;
++static bool tor_broken;
++static uint32_t tor_busy;
++static int tor_pulses;
++static const char tor_hot[] = "too hot", tor_down[] = "system going down", tor_limit[] = "time limit";
++
++/* A value counts only when two reads in a row agree (see hap_get). */
++static int
++tor_get(unsigned sid, unsigned addr, uint8_t *v)
++{
++	uint8_t a, b;
++	for (int i = 0; i < 5; i++) {
++		if (bergamota_spmi_read(sid, addr, &a) == 0) {
++			delay(20);
++			if (bergamota_spmi_read(sid, addr, &b) == 0 && a == b) {
++				*v = a;
++				return 0;
++			}
++		}
++		IOSleep(1);
++	}
++	return -1;
++}
++
++static bool
++tor_put(unsigned r, uint8_t v)
++{
++	uint8_t now;
++	for (int i = 0; i < 4; i++) {
++		if (bergamota_spmi_write(3, TOR(r), &v, 1) == 0) {
++			/* sent again: only what reads back counts (at reset time nothing may sleep) */
++			return i == 0 || sp_atomic || (tor_get(3, TOR(r), &now) == 0 && now == v);
++		}
++		delay(50);      /* dropped: the key driver polls on the same arbiter without our lock */
++	}
++	return false;
++}
++
++/* Read-modify-write, read back. */
++static bool
++tor_set(unsigned r, uint8_t mask, uint8_t v)
++{
++	uint8_t old, now;
++	if (tor_get(3, TOR(r), &old) != 0) {
++		return false;
++	}
++	v = (uint8_t)((old & ~mask) | (v & mask));
++	return v == old || (tor_put(r, v) && tor_get(3, TOR(r), &now) == 0 && now == v);
++}
++
++static bool
++tor_off(void)
++{
++	for (int i = 0; i < 5; i++) {
++		uint8_t led = 7, mod = 0x80;
++		bool ok = tor_put(0x4cu, 0);
++		ok = tor_put(0x46u, 0) && ok;
++		if (ok && tor_get(3, TOR(0x4cu), &led) == 0 && tor_get(3, TOR(0x46u), &mod) == 0 && !(led & 7u) && !(mod & 0x80u)) {
++			return true;
++		}
++		IOSleep(2);
++	}
++	return false;
++}
++
++/* Reset time, possibly a panic (bergamota_spmi_atomic): off, and nothing may light it again. */
++static void
++tor_dark(void)
++{
++	sp_torch_writes = false;
++	if (tor_lit) {
++		(void)tor_put(0x4cu, 0);
++		(void)tor_put(0x46u, 0);
++	}
++}
++
++/* Battery temperature from the fuel gauge: 11 bits, quarters of a kelvin. */
++static int
++tor_battery(int *celsius)
++{
++	uint8_t hi, lo, again;
++	for (int i = 0; i < 3; i++) {
++		if (tor_get(2, 0x4151u, &hi) != 0 || tor_get(2, 0x4150u, &lo) != 0 || tor_get(2, 0x4151u, &again) != 0) {
++			return -1;
++		}
++		if (hi == again) {
++			*celsius = (((hi & 7) << 8) | lo) / 4 - 273;
++			return *celsius < -30 || *celsius > 100 ? -1 : 0;
++		}
++	}
++	return -1;
++}
++
++/* Why the light must not be on now, or NULL. */
++static const char *
++tor_trouble(void)
++{
++	uint8_t v, kind;
++	int c;
++	if (get_system_inshutdown()) {
++		return tor_down;
++	}
++	if (tor_get(3, TOR(0x08u), &v) != 0) {
++		return "LED status unreadable";
++	}
++	if (v != 0) {
++		return "LED shorted or open";
++	}
++	if (tor_get(3, TOR(0x09u), &v) != 0) {
++		return "block status unreadable";
++	}
++	if (v != 0) {
++		return "block over-temperature, supply droop or current limit";
++	}
++	if (tor_get(2, 0x2405u, &kind) != 0 || (kind != 8 && kind != 9) || tor_get(2, 0x2408u, &v) != 0) {
++		return "PMIC temperature alarm unreadable";
++	}
++	if (v & (kind == 8 ? 0x03u : 0x70u)) {
++		return tor_hot;
++	}
++	if (tor_battery(&c) != 0) {
++		return "battery temperature unreadable";
++	}
++	return c >= TOR_HOT_C ? tor_hot : NULL;
++}
++
++static uint8_t
++tor_code(bool hold)
++{
++	int v = hold ? (tor_level * 6 + 999) / 1000 - 1 : (tor_ma < 0 ? 0 : tor_ma > 75 ? 75 : tor_ma) * 2 / 25 - 1;
++	return (uint8_t)(v < 0 ? 0 : v > (int)TOR_CODE_MAX ? (int)TOR_CODE_MAX : v);
++}
++
++/* Thread context, sleeps while the light is on. NULL, or why it ended or never started. The light is off again on every way out. */
++static const char *
++tor_run(unsigned ms, bool hold)
++{
++	uint8_t type = 0, sub = 0, code = tor_code(hold), want, on = 1;
++	int t = hold || tor_timer > TOR_TIMER_MS ? TOR_TIMER_MS : tor_timer < 100 ? 100 : tor_timer;
++	uint8_t timer = (uint8_t)(0x80 | (t / 10 - 1));
++	uint64_t now, end, again;
++	const char *why;
++
++	if (bergamota_spmi_init() != 0 || tor_get(3, TOR(4), &type) != 0 || tor_get(3, TOR(5), &sub) != 0 || type != 0x18 || sub != 3) {
++		printf("BERGAMOTA TORCH: no PMI8998 flash block at SID 3 0xd300 (type %#x subtype %#x): nothing written\n", type, sub);
++		return "no flash block";
++	}
++	why = tor_trouble();
++	if (why != NULL) {
++		printf("BERGAMOTA TORCH: not lit: %s\n", why);
++		return why;
++	}
++	sp_torch_writes = true;
++	if (!tor_off() || !tor_set(0x47u, 0x0f, 0) || !tor_set(0x49u, 0x07, 0) || !tor_set(0x4au, 0x07, 0) ||
++	    !tor_set(0x43u, 0x7f, code) || !tor_set(0x44u, 0x7f, code) || !tor_set(0x40u, 0xff, timer) || !tor_set(0x41u, 0xff, timer)) {
++		why = "configuration";
++	}
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &end);
++	clock_interval_to_deadline(TOR_RESTART_MS, NSEC_PER_MSEC, &again);
++	if (why == NULL) {
++		tor_lit = true;
++		if (!tor_put(0x46u, 0x80) || !tor_put(0x4cu, 3)) {
++			why = "start";
++		}
++	}
++	while (why == NULL && (!hold || tor_level != 0)) {
++		now = mach_absolute_time();
++		if (now >= end) {
++			why = hold ? tor_limit : NULL;
++			break;
++		}
++		if (hold && now >= again) {
++			if (!tor_put(0x4cu, on) || !tor_put(0x4cu, 3)) {
++				why = "timer restart";
++				break;
++			}
++			on ^= 3;
++			clock_interval_to_deadline(TOR_RESTART_MS, NSEC_PER_MSEC, &again);
++		}
++		want = tor_code(hold);
++		if (want != code) {
++			if (!tor_set(0x43u, 0x7f, want) || !tor_set(0x44u, 0x7f, want)) {
++				why = "brightness";
++				break;
++			}
++			code = want;
++		}
++		IOSleep(10);
++		why = tor_trouble();
++	}
++	if (tor_off()) {
++		tor_lit = false;
++	} else {
++		why = "OFF NOT CONFIRMED";
++	}
++	sp_torch_writes = false;
++	if (why != NULL && why != tor_hot && why != tor_down && why != tor_limit) {
++		tor_broken = true;
++	}
++	printf("BERGAMOTA TORCH: off (%s)%s, last %u.%u mA per LED\n", why != NULL ? why : "done",
++	    tor_broken ? ", stays off until the next boot" : "", (code + 1) * 125 / 10, (code + 1) * 125 % 10);
++	return why;
++}
++
++static void
++tor_hold(void *arg, wait_result_t w)
++{
++#pragma unused(arg, w)
++	do {
++		if (tor_run(TOR_HOLD_MS, true) != NULL) {
++			tor_level = 0;          /* must be asked for anew */
++		}
++		__atomic_store_n(&tor_busy, 0, __ATOMIC_SEQ_CST);
++	} while (tor_level != 0 && !__atomic_exchange_n(&tor_busy, 1, __ATOMIC_SEQ_CST));
++	thread_terminate(current_thread());
++}
++
++/* 0 or an errno; the light itself comes on (or not) in its own thread. */
++static int
++tor_want(int level)
++{
++	thread_t th;
++	if (level < 0 || level > 1000) {
++		return EINVAL;
++	}
++	if (level != 0 && tor_broken) {
++		return EIO;
++	}
++	tor_level = level;
++	__sync_synchronize();
++	if (level == 0 || __atomic_exchange_n(&tor_busy, 1, __ATOMIC_SEQ_CST)) {
++		return 0;               /* off, or the running thread takes the new level */
++	}
++	if (kernel_thread_start(tor_hold, NULL, &th) != KERN_SUCCESS) {
++		tor_level = 0;
++		__atomic_store_n(&tor_busy, 0, __ATOMIC_SEQ_CST);
++		return ENOMEM;
++	}
++	thread_deallocate(th);
++	return 0;
++}
++
++static int
++tor_pulse(int ms)
++{
++	const char *why;
++	if (ms < 1 || ms > TOR_PULSE_MAX) {
++		return EINVAL;
++	}
++	if (tor_broken) {
++		return EIO;
++	}
++	if (__atomic_exchange_n(&tor_busy, 1, __ATOMIC_SEQ_CST)) {
++		return EBUSY;
++	}
++	why = tor_run((unsigned)ms, false);
++	tor_pulses += why == NULL;
++	__atomic_store_n(&tor_busy, 0, __ATOMIC_SEQ_CST);
++	return why == NULL ? 0 : why == tor_hot ? EAGAIN : EIO;
++}
++/* TORCH END */
++
++/* From bergamota_spmi_init_locked(), before anyone else can use the arbiter. */
++static void
++tor_init(void)
++{
++	uint32_t v = 0;
++	if (!bergamota_board_beryllium() || !PE_parse_boot_argn("bergamotatorch", &v, sizeof(v)) || v < 1 || v > 3) {
++		return;
++	}
++	tor_mode = (int)v;
++	uint16_t apid = sp_find_apid(0x3d3u);
++	unsigned owner = apid == SP_NO_APID ? 7u : sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u;
++	sp_torch_ready = v >= 2 && owner == 0 && sp_wch_map(apid) != 0;
++	printf("BERGAMOTA TORCH: mode %u, APID %u owner EE %u, %s\n", v, apid, owner, sp_torch_ready ? "writable" : "read only");
++}
++
++static int
++tor_ms_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = tor_broken ? -1 : tor_pulses;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	return tor_mode < 2 || !sp_torch_ready ? ENODEV : tor_pulse(v);
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_torch_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, tor_ms_sysctl, "I",
++    "write 1..1000: light the rear LEDs that many ms (bergamotatorch=2); read: pulses so far, -1 = failed");
++SYSCTL_INT(_kern, OID_AUTO, bergamota_torch_ma, CTLFLAG_RW | CTLFLAG_LOCKED, &tor_ma, 0, "pulse current per LED, used within 12..75 mA");
++SYSCTL_INT(_kern, OID_AUTO, bergamota_torch_timer, CTLFLAG_RW | CTLFLAG_LOCKED, &tor_timer, 0, "pulse hardware timer, used within 100..1280 ms");
++
++/* The steady light, for iOS's flashlight (cameracaptured runs as mobile). */
++static int
++tor_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = tor_broken ? -1 : tor_level;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	char name[32] = "";
++	proc_selfname(name, sizeof(name));
++	if (!kauth_cred_issuser(kauth_cred_get()) && strncmp(name, "cameracaptured", sizeof(name)) != 0) {
++		return EPERM;
++	}
++	return tor_mode < 3 || !sp_torch_ready ? ENODEV : tor_want(v);
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, tor_sysctl, "I",
++    "0..1000: the steady torch (bergamotatorch=3), -1 = failed");
++
++/* Reads only: the flash block 0x00-0x7f, the PMIC temperature alarm and the battery temperature, as text. */
++static int
++tor_dump_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1)
++	char s[600];
++	int n = 0, c = -999;
++	uint8_t v;
++	if (tor_mode < 1 || bergamota_spmi_init() != 0) {
++		return ENODEV;
++	}
++	if (req->newptr != USER_ADDR_NULL) {
++		return EPERM;
++	}
++	for (unsigned r = 0; r < 0x80u; r++) {
++		if ((r & 15u) == 0) {
++			n += scnprintf(s + n, sizeof(s) - (size_t)n, "%sd3%02x:", r ? "\n" : "", r);
++		}
++		n += (!arg2 || r == 0x08u || r == 0x09u || r == 0x10u || r == 0x46u || r == 0x4cu) && tor_get(3, TOR(r), &v) == 0 ? scnprintf(s + n, sizeof(s) - (size_t)n, " %02x", v) : scnprintf(s + n, sizeof(s) - (size_t)n, " --");
++	}
++	if (arg2) {
++		return SYSCTL_OUT(req, s, (size_t)n + 1);
++	}
++	n += scnprintf(s + n, sizeof(s) - (size_t)n, "\nalarm 2404 2405 2408 2446:");
++	for (unsigned i = 0; i < 4; i++) {
++		static const uint8_t reg[4] = { 0x04, 0x05, 0x08, 0x46 };
++		n += tor_get(2, 0x2400u + reg[i], &v) == 0 ? scnprintf(s + n, sizeof(s) - (size_t)n, " %02x", v) : scnprintf(s + n, sizeof(s) - (size_t)n, " --");
++	}
++	(void)tor_battery(&c);
++	n += scnprintf(s + n, sizeof(s) - (size_t)n, "\nbattery %d C\nwritable %d", c, sp_torch_ready);
++	return SYSCTL_OUT(req, s, (size_t)n + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_torch_dump, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, tor_dump_sysctl, "A",
++    "flash LED registers (bergamotatorch=1)");
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_torch_lihat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 1, tor_dump_sysctl, "A",
++    "the same, only status and enable registers: quick enough to watch a pulse");
++
+ /* The brightness slider for backboardd (it runs as mobile): BergamotaFramebuffer.cpp writes the WLED on its vsync timer. */
+ extern int bergamota_fb_bl(int permille);
+ static volatile int bl_ask = -1, bl_max = 1000;         /* what backboardd last asked for; the ceiling */

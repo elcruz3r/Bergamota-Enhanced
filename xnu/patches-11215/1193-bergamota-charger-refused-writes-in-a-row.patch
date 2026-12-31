@@ -1,0 +1,39 @@
+1193: charging control gives up after six refused writes in a row, not six since the start
+
+The count was never set back, so six writes dropped over days switched charging control off until the next restart. On a PC, with one of 20 writes dropped,
+the old code gave up and this one does not; when every write is refused, both do. It was not seen on the phone.
+
+--- a/bsd/dev/bergamota_charger.c
++++ b/bsd/dev/bergamota_charger.c
+@@ -204,6 +204,7 @@
+ 	unsigned icl_sel;               /* last ICL (mA) the policy chose, 0 = hardware */
+ 	unsigned stable, safe, bad;
+ 	unsigned writes, write_fails, applies, restores;
++	unsigned write_row;             /* refused in a row; one dropped now and then is no refusal */
+ 	bool event;
+ 	bool rr_gap, rr_chk, rr_any, rr_have_icl;       /* 1144: gap seen / result due / ever rerun / rr_icl_ma valid */
+ 	unsigned rr_gap_s, rr_last_s, rr_chk_s, rr_n, rr_total, rr_icl_ma;
+@@ -542,8 +543,10 @@
+ 	cs.writes++;
+ 	if (bergamota_spmi_write(SC_SID, addr, &want, 1) != 0) {
+ 		cs.write_fails++;
++		cs.write_row++;
+ 		return -1;
+ 	}
++	cs.write_row = 0;
+ 	*cache = want;
+ 	return 1;
+ }
+@@ -784,10 +787,10 @@
+ 			if (wrote > 0) {
+ 				sc_read_all(&s);        /* what the registers say now */
+ 			}
+-			if (cs.bad >= 5u || cs.write_fails >= 6u) {
++			if (cs.bad >= 5u || cs.write_row >= 6u) {
+ 				cs.failed = true;
+ 				cs.event = true;
+-				cs.why = cs.write_fails >= 6u ? "write-refused" : "not-taking-effect";
++				cs.why = cs.write_row >= 6u ? "write-refused" : "not-taking-effect";
+ 				printf("BERGAMOTA CHARGER: control stopped (%s); registers left as they are\n", cs.why);
+ 				sc_restore(&s, cs.why);
+ 			}

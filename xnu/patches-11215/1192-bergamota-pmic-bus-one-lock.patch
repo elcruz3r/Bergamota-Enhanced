@@ -1,0 +1,77 @@
+1192: one lock for everybody on the power chip's bus
+
+The key driver read the bus every 20 ms through its own mapping, without the lock the other drivers share. Two commands at once get dropped, so now and
+then a write of another driver was lost. The key driver takes the lock for each read now, about 1 ms at most, and goes on without it before the bus is set
+up and at reset time, as before. On the phone: 42 failed key reads in about 3 minutes with the old kernel, none in about 28 minutes with this one, and no
+dropped write; the three keys and the brightness slider work. A long charge and a whole night were not tried.
+
+--- a/bsd/dev/bergamota_keys.c
++++ b/bsd/dev/bergamota_keys.c
+@@ -18,6 +18,8 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void bergamota_hid_key(int key, int down);
++extern bool bergamota_spmi_take(void);   /* bergamota_spmi.c: the arbiter drops two commands at once */
++extern void bergamota_spmi_put(bool got);
+ void bergamota_keys_init(void);
+ 
+ #define KEYS_CORE_PA     0x0c440000u
+@@ -63,7 +65,7 @@
+ }
+ 
+ static bool
+-keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
++keys_read_locked(uint16_t apid, uint16_t addr, uint8_t *out)
+ {
+ 	if (apid == KEYS_NO_APID) {
+ 		return false;
+@@ -87,6 +89,15 @@
+ 	return false;
+ }
+ 
++static bool
++keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
++{
++	bool got = bergamota_spmi_take();
++	bool ok = keys_read_locked(apid, addr, out);
++	bergamota_spmi_put(got);
++	return ok;
++}
++
+ /*
+  * Now and then one read returns another register's byte (GPIO status 0x10, 0x20,
+  * 0x79: only 0 and 1 exist), which was a key press of one poll. Believe a value
+--- a/bsd/dev/bergamota_spmi.c
++++ b/bsd/dev/bergamota_spmi.c
+@@ -73,6 +73,22 @@
+ 	}
+ }
+ 
++/*
++ * For the other user of the arbiter (bergamota_keys.c), thread context, one command at a time: two commands under way at once get dropped.
++ * false: not started yet, or reset time; then the caller goes on without the lock, as it always did.
++ */
++bool
++bergamota_spmi_take(void)
++{
++	return __atomic_load_n(&sp_ready, __ATOMIC_ACQUIRE) && sp_take();
++}
++
++void
++bergamota_spmi_put(bool got)
++{
++	sp_put(got);
++}
++
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+ {
+@@ -142,7 +158,7 @@
+ 		    arb_version, sp_count);
+ 		return -1;
+ 	}
+-	sp_ready = true;
++	__atomic_store_n(&sp_ready, true, __ATOMIC_RELEASE);
+ 	printf("BERGAMOTA BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+ 	    arb_version, sp_count);
+ 	return 0;

@@ -1,0 +1,481 @@
+1191: threads that draw the interface use the fast cores first
+
+All eight cores share one queue, so an interface thread that woke while the four A75s were busy took a slow A55 and stayed there until it blocked. While
+the screen is lit, user threads of base priority 37 and up now take the A75 of less important work instead, and an A75 that goes idle calls such threads
+back from the A55s. They still use an A55 when every A75 has interface work. kern.bergamota_inti1 is that priority, 37 by default; 0 is the old choice.
+It is off while the screen is dark and until 1 s after the chip's own heat limiter slowed the A75s. Measured on the phone while swiping the home screen, 8
+rounds against 8: 20.93 to 19.23 ms a picture, and 18.7 to 9.6 % of the pictures took more than 25 ms. The power it costs was not measured. The heat
+limiter never acted on the phone, so standing aside for it was only tried on a PC. kern.bergamota_inti1_stat counts who ran where.
+
+--- a/bsd/dev/bergamota_cpufreq.c
++++ b/bsd/dev/bergamota_cpufreq.c
+@@ -111,6 +111,10 @@
+ extern boolean_t bergamota_cpu_signal_is_enabled(unsigned int cpu);
+ extern void bergamota_gpu_input_boost(uint64_t now);        /* bsd/dev/bergamota_a630.c */
+ extern int bergamota_lmh_factory(void);        /* bsd/dev/bergamota_a630_pas.c */
++extern int bergamota_fb_dark(void);            /* iokit/Kernel/arm/BergamotaFramebuffer.cpp */
++extern void bergamota_inti1_setel(int setel, bool gelap);      /* INTI-1, osfmk/kern/sched_prim.c */
++extern size_t bergamota_inti1_teks(char *buf, size_t cap, int setel);
++static int cf_inti1 = 37;  /* kern.bergamota_inti1; 37 won on the phone (logs/inti1/ukur-1.txt), 0 = off */
+ void bergamota_cpufreq_max(void);
+ void bergamota_input_boost(void);
+ 
+@@ -569,6 +573,23 @@
+ 	printf("%s\n", line);
+ }
+ 
++/*
++ * INTI-1 must not work against the limiter: from the moment it holds the A75s below the governor's ceiling until 1 s after it lets go,
++ * interface threads may use the A55s as without INTI-1. vote 0 = no reading.
++ */
++static bool
++cf_inti1_minggir(uint32_t vote_khz, uint32_t cap_khz)
++{
++	static unsigned sisa;
++
++	if (vote_khz != 0 && vote_khz < cap_khz) {
++		sisa = 1000 / GOV_PERIOD_MS;
++	} else if (sisa != 0) {
++		sisa--;
++	}
++	return sisa != 0;
++}
++
+ /* Core-class steering of the scheduler's idle-CPU choice (osfmk/kern/sched_prim.c). */
+ static void
+ cf_amp_setup(void)
+@@ -669,6 +690,9 @@
+ 	}
+ 	for (;;) {
+ 		cf_sleep_ms(period);
++		bool minggir = cf_dom[1].state == CF_APPLIED &&
++		    cf_inti1_minggir((cf_rd(&cf_dom[1], CPUFREQ_CURRENT_VOTE) & 0x3ffu) * CPUFREQ_XO_KHZ, cf_dom[1].khz[cf_dom[1].cap]);
++		bergamota_inti1_setel(cf_inti1, bergamota_fb_dark() != 0 || minggir);
+ 		uint64_t now = mach_absolute_time();
+ 		uint64_t wall = now - last, wall_ns;
+ 		last = now;
+@@ -835,6 +859,42 @@
+     "Poco F1 cpufreq governor state per cluster (see bsd/dev/bergamota_cpufreq.c)");
+ 
+ static int
++cf_inti1_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = cf_inti1, err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (v != 0 && (v < 31 || v > 63)) {
++		return EINVAL;
++	}
++	cf_inti1 = v;           /* the governor thread applies it at its next step, at most 25 ms later */
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_inti1, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, cf_inti1_sysctl, "I",
++    "INTI-1: with the screen lit, user threads of at least this base priority queue on the A75s (46: interface QoS); 0: as before");
++
++static int
++cf_inti1_stat_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	const size_t cap = 32768;
++	if (req->oldptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, NULL, cap);
++	}
++	char *buf = kalloc_data(cap, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	int err = SYSCTL_OUT(req, buf, bergamota_inti1_teks(buf, cap, cf_inti1) + 1);
++	kfree_data(buf, cap);
++	return err;
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_inti1_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cf_inti1_stat_sysctl, "A",
++    "INTI-1: time and runs per core and class, and per user thread of base priority 31 and up: microseconds/runs on A55 and A75");
++
++static int
+ cf_l3_sysctl SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2)
+--- /dev/null
++++ b/osfmk/kern/bergamota_inti1.h
+@@ -0,0 +1,67 @@
++/*
++ * INTI-1: interface threads queue on the Cortex-A75s while the screen is lit. Decisions only, no kernel types: osfmk/kern/sched_prim.c
++ * includes it, and so does the laptop test (work/inti1/uji.c). The includer defines, for a core number c:
++ *   INTI1_PRI(c) priority of what runs on c, INTI1_TERIKAT(c) that thread is bound to c, INTI1_UI(c) it is an interface thread.
++ */
++#define INTI1_RT 97     /* BASEPRI_RTQUEUES: from here on the real-time queue decides, not the ordinary one */
++
++/*
++ * An A75 for an interface thread, or -1 = the stock choice (an idle A55, else the least important core). idle, jalan = A75s that are
++ * idle / run a thread and have no preemption pending; hint = the thread's last core or -1; akhir = the last core handed out.
++ * *desak: the core runs something that is not interface work and less important than this thread; that has to make room.
++ */
++static inline int
++inti1_pilih(uint64_t idle, uint64_t jalan, int hint, int akhir, int pri, int batas, bool *desak)
++{
++	int cpu = -1, rendah = pri < batas ? pri : batas;
++
++	*desak = false;
++	if (idle != 0) {
++		uint64_t sesudah = idle & ~((2ULL << (akhir & 63)) - 1);        /* akhir is -1 until a core was handed out: then all of idle, from its lowest */
++		if (hint >= 0 && (idle >> hint & 1)) {
++			return hint;
++		}
++		return __builtin_ctzll(sesudah != 0 ? sesudah : idle);
++	}
++	for (; jalan != 0; jalan &= jalan - 1) {
++		int c = __builtin_ctzll(jalan);
++		if (!INTI1_TERIKAT(c) && INTI1_PRI(c) < rendah) {
++			rendah = INTI1_PRI(c);
++			cpu = c;
++		}
++	}
++	*desak = cpu >= 0;
++	return cpu;
++}
++
++/* Must the running thread leave this core? An interface thread leaves an A55 for an idle A75; anything else leaves an A75 it was asked to clear. */
++static inline bool
++inti1_hindari(bool a75, bool ui, bool diminta, uint64_t idle, int pri)
++{
++	return pri < INTI1_RT && (a75 ? diminta && !ui : ui && idle != 0);
++}
++
++/*
++ * The A55s to signal when an A75 goes idle: all that run an interface thread, as sched_amp_balance() does. Each looks again with
++ * inti1_hindari(), so only as many leave as there are idle A75s; signalling just one would be wasted if that thread blocks first.
++ */
++static inline uint64_t
++inti1_tarik(uint64_t jalan)
++{
++	uint64_t peta = 0;
++
++	for (; jalan != 0; jalan &= jalan - 1) {
++		int c = __builtin_ctzll(jalan);
++		if (INTI1_UI(c) && INTI1_PRI(c) < INTI1_RT) {
++			peta |= 1ULL << c;
++		}
++	}
++	return peta;
++}
++
++/* The threshold in force: 0 = everything as without INTI-1. */
++static inline int
++inti1_batas(int setel, bool kelas_ada, bool gelap)
++{
++	return kelas_ada && !gelap ? setel : 0;
++}
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2470,6 +2470,208 @@
+ #endif
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++/*
++ * INTI-1. All cores share one pset and one run queue, so an interface thread that woke while the four A75s were busy took an idle A55 and
++ * stayed there until it blocked. With bergamota_inti1_batas != 0 (sysctl kern.bergamota_inti1, and the screen is lit), a user thread with
++ * base_pri >= bergamota_inti1_batas takes the A75 of less important work instead, and an A75 that goes idle calls such threads back
++ * from an A55. It still runs on an A55 when every A75 has interface work. The rest is XNU's own: AST_REBALANCE, sched_ipi_action().
++ */
++extern uint64_t bergamota_amp_big_mask;
++extern void proc_name(int pid, char *buf, int size);
++static int bergamota_inti1_batas;
++static uint64_t inti1_minta;                    /* A75s whose thread was asked to make room; pset lock */
++static uint64_t inti1_desak, inti1_turun, inti1_ambil;  /* asked for room / no A75 to be had / A55s signalled; pset lock */
++
++/* Who ran where, always counted. Each core writes only its own entry, without locks; a reader may see one update half done. */
++#define INTI1_SLOT 128
++struct inti1_utas {
++	uint64_t tid, akhir, lama;              /* last seen and time on core, mach units */
++	uint32_t n;
++	int pid;
++	int pri;
++};
++static struct inti1_cpu {
++	uint64_t mulai, lama[5];                /* kernel, base_pri < 31, 31..45, 46..96, real time */
++	uint32_t n[5], tabrak, curi;            /* tabrak: runs not listed, the slot belonged to another recent thread; curi: see below */
++	bool ui;                                /* the thread on core is an interface thread */
++	struct inti1_utas u[INTI1_SLOT];
++} __attribute__((aligned(128))) inti1_cpu[MAX_CPUS];
++
++#define INTI1_PRI(c)     (processor_array[c]->current_pri)
++#define INTI1_TERIKAT(c) (processor_array[c]->current_is_bound)
++#define INTI1_UI(c)      (os_atomic_load(&inti1_cpu[c].ui, relaxed))
++#include <kern/bergamota_inti1.h>
++_Static_assert(INTI1_RT == BASEPRI_RTQUEUES, "INTI-1: real-time queue priority");
++
++static inline bool
++inti1_ui(thread_t thread, int batas)
++{
++	return batas != 0 && thread->base_pri >= batas && get_threadtask(thread) != kernel_task;
++}
++
++static inline uint64_t
++inti1_a75(processor_set_t pset, int keadaan)
++{
++	return pset->cpu_state_map[keadaan] & pset->recommended_bitmask & os_atomic_load(&bergamota_amp_big_mask, relaxed);
++}
++
++/* the governor thread, every 25 ms; the A75 mask is 0 unless both core classes are up */
++void bergamota_inti1_setel(int setel, bool gelap);
++void
++bergamota_inti1_setel(int setel, bool gelap)
++{
++	os_atomic_store(&bergamota_inti1_batas, inti1_batas(setel, os_atomic_load(&bergamota_amp_big_mask, relaxed) != 0, gelap), relaxed);
++}
++
++/* pset locked: the A75 this thread should queue on, PROCESSOR_NULL = the stock choice */
++static processor_t
++bergamota_inti1_pilih(processor_set_t pset, processor_t hint, thread_t thread)
++{
++	int batas = os_atomic_load(&bergamota_inti1_batas, relaxed);
++	bool desak;
++
++	if (!inti1_ui(thread, batas)) {
++		return PROCESSOR_NULL;
++	}
++	int cpu = inti1_pilih(inti1_a75(pset, PROCESSOR_IDLE), inti1_a75(pset, PROCESSOR_RUNNING) & ~pset->realtime_map &
++	    ~pset->pending_AST_URGENT_cpu_mask & ~pset->pending_AST_PREEMPT_cpu_mask, hint ? hint->cpu_id : -1,
++	    pset->cpu_preferred_last_chosen, thread->sched_pri, batas, &desak);
++	if (cpu < 0) {
++		inti1_turun++;
++		return PROCESSOR_NULL;
++	}
++	if (desak) {
++		inti1_desak++;
++		bit_set(inti1_minta, cpu);
++	}
++	pset->cpu_preferred_last_chosen = cpu;
++	return processor_array[cpu];
++}
++
++/* pset locked, processor is the current one: must this thread leave it? */
++static bool
++bergamota_inti1_hindari(processor_set_t pset, processor_t processor, thread_t thread)
++{
++	int batas = os_atomic_load(&bergamota_inti1_batas, relaxed);
++
++	return batas != 0 && thread->bound_processor == PROCESSOR_NULL &&
++	       inti1_hindari(bit_test(os_atomic_load(&bergamota_amp_big_mask, relaxed), processor->cpu_id), inti1_ui(thread, batas),
++	           bit_test(inti1_minta, processor->cpu_id), inti1_a75(pset, PROCESSOR_IDLE), thread->sched_pri);
++}
++
++/* pset locked, this processor just went idle: the A55s to send SCHED_IPI_IMMEDIATE once the pset is unlocked (a running core never gets another kind for this event) */
++static uint64_t
++bergamota_inti1_tarik(processor_set_t pset, processor_t processor)
++{
++	uint64_t a75 = os_atomic_load(&bergamota_amp_big_mask, relaxed);
++
++	if (os_atomic_load(&bergamota_inti1_batas, relaxed) == 0 || !processor->is_recommended || !bit_test(a75, processor->cpu_id)) {
++		return 0;
++	}
++	uint64_t peta = inti1_tarik(pset->cpu_state_map[PROCESSOR_RUNNING] & ~a75 & ~pset->pending_AST_URGENT_cpu_mask);
++	for (int c = lsb_first(peta); c >= 0; c = lsb_next(peta, c)) {
++		inti1_ambil++;
++		(void)sched_ipi_action(processor_array[c], NULL, SCHED_IPI_EVENT_REBALANCE);
++	}
++	return peta;
++}
++
++/* splsched, at every context switch: old (may be THREAD_NULL) ran on this core until processor->last_dispatch, self runs now */
++static void
++bergamota_inti1_catat(processor_t processor, thread_t old, thread_t self)
++{
++	struct inti1_cpu *c = &inti1_cpu[processor->cpu_id];
++	uint64_t kini = processor->last_dispatch, lama = c->mulai ? kini - c->mulai : 0, a75 = os_atomic_load(&bergamota_amp_big_mask, relaxed);
++	bool ui = inti1_ui(self, os_atomic_load(&bergamota_inti1_batas, relaxed));
++
++	c->mulai = kini;
++	os_atomic_store(&c->ui, ui, relaxed);
++	if (ui && !bit_test(a75, processor->cpu_id)) {
++		/* the run queue is shared: this A55 took the thread before the A75 it was meant for woke up. That one finds nothing, goes idle and calls it back. */
++		if (self->chosen_processor != PROCESSOR_NULL && bit_test(a75, self->chosen_processor->cpu_id)) {
++			c->curi++;
++		}
++		/* handed over directly on an A55, or an A75 went idle meanwhile: thread_select() looks again, with the pset locked */
++		if (self->sched_pri < BASEPRI_RTQUEUES && inti1_a75(processor->processor_set, PROCESSOR_IDLE) != 0) {
++			ast_on(AST_PREEMPT);
++		}
++	}
++	if (old == THREAD_NULL || (old->state & TH_IDLE)) {
++		return;
++	}
++	task_t task = get_threadtask(old);
++	int pri = old->base_pri;
++	int k = task == kernel_task ? 0 : pri < BASEPRI_DEFAULT ? 1 : pri < BASEPRI_BACKGROUND ? 2 : pri < BASEPRI_RTQUEUES ? 3 : 4;
++	c->lama[k] += lama;
++	c->n[k]++;
++	if (k < 2) {
++		return;
++	}
++	struct inti1_utas *u = &c->u[thread_tid(old) % INTI1_SLOT];
++	if (u->tid != thread_tid(old)) {
++		if (u->tid != 0 && kini - u->akhir < sched_one_second_interval) {
++			c->tabrak++;
++			return;
++		}
++		*u = (struct inti1_utas){ .tid = thread_tid(old), .pid = task_pid(task) };
++	}
++	u->akhir = kini;
++	u->lama += lama;
++	u->n++;
++	u->pri = pri;
++}
++
++/* The text of kern.bergamota_inti1_stat, not on any hot path. Times in microseconds since boot (a thread's: since it got its slot). */
++size_t bergamota_inti1_teks(char *buf, size_t cap, int setel);
++size_t
++bergamota_inti1_teks(char *buf, size_t cap, int setel)
++{
++	uint64_t a75 = os_atomic_load(&bergamota_amp_big_mask, relaxed), ns;
++	size_t n = (size_t)scnprintf(buf, cap, "inti1 v1 setel=%d berlaku=%d a75=%llu desak=%llu turun=%llu ambil=%llu\n", setel,
++	    os_atomic_load(&bergamota_inti1_batas, relaxed), a75, inti1_desak, inti1_turun, inti1_ambil);
++
++	for (int i = 0; i < MAX_CPUS; i++) {
++		n += (size_t)scnprintf(buf + n, cap - n, "cpu%d %s", i, bit_test(a75, i) ? "A75" : "A55");
++		for (int k = 0; k < 5; k++) {
++			static const char *const nama[] = { "kernel", "latar", "biasa", "ui", "rt" };
++			absolutetime_to_nanoseconds(inti1_cpu[i].lama[k], &ns);
++			n += (size_t)scnprintf(buf + n, cap - n, " %s=%llu/%u", nama[k], ns / NSEC_PER_USEC, inti1_cpu[i].n[k]);
++		}
++		n += (size_t)scnprintf(buf + n, cap - n, " tabrak=%u curi=%u\n", inti1_cpu[i].tabrak, inti1_cpu[i].curi);
++	}
++	/* interface and real-time threads first: they are what must not be cut off when the text is full */
++	for (int putaran = 0; putaran < 2; putaran++) {
++		for (int s = 0; s < INTI1_SLOT * MAX_CPUS; s++) {
++			int i = s % MAX_CPUS, j;
++			struct inti1_utas u = inti1_cpu[i].u[s / MAX_CPUS];
++			uint64_t lama[2] = { 0, 0 };
++			uint32_t kali[2] = { 0, 0 };
++			char nama[33] = "?";
++
++			for (j = 0; j < i && inti1_cpu[j].u[s / MAX_CPUS].tid != u.tid; j++) {
++			}
++			if (u.tid == 0 || j < i || (u.pri >= BASEPRI_BACKGROUND) != (putaran == 0)) {
++				continue;
++			}
++			for (j = i; j < MAX_CPUS; j++) {
++				struct inti1_utas v = inti1_cpu[j].u[s / MAX_CPUS];
++				if (v.tid == u.tid) {
++					lama[bit_test(a75, j)] += v.lama;
++					kali[bit_test(a75, j)] += v.n;
++				}
++			}
++			proc_name(u.pid, nama, sizeof(nama));
++			absolutetime_to_nanoseconds(lama[0], &lama[0]);
++			absolutetime_to_nanoseconds(lama[1], &lama[1]);
++			n += (size_t)scnprintf(buf + n, cap - n, "utas %llu pid=%d pri=%d a55=%llu/%u a75=%llu/%u %s\n", u.tid, u.pid, u.pri,
++			    lama[0] / NSEC_PER_USEC, kali[0], lama[1] / NSEC_PER_USEC, kali[1], nama);
++		}
++	}
++	return n;
++}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
++
+ /*
+  * Called with pset locked, on a processor that is committing to run a new thread
+  * Will transition an idle or dispatching processor to running as it picks up
+@@ -2493,6 +2695,9 @@
+ 	}
+ 
+ 	processor_state_update_from_thread(processor, new_thread, true);
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++	bit_clear(inti1_minta, processor->cpu_id);
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+ 
+ 	if (new_thread->sched_pri >= BASEPRI_RTQUEUES) {
+ 		bit_set(pset->realtime_map, processor->cpu_id);
+@@ -2801,6 +3006,9 @@
+ 		bool bound_elsewhere     = thread->bound_processor != PROCESSOR_NULL && thread->bound_processor != processor;
+ 
+ 		bool avoid_processor     = !is_yielding && SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, *reason);
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++		avoid_processor |= !is_yielding && bergamota_inti1_hindari(pset, processor, thread);
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+ 
+ 		bool ok_to_run_realtime_thread = sched_ok_to_run_realtime_thread(pset, processor, true);
+ 
+@@ -3131,8 +3339,16 @@
+ 
+ 		clear_pending_AST_bits(pset, processor, 7);
+ 
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++		uint64_t inti1_a55 = bergamota_inti1_tarik(pset, processor);
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+ 		/* Invoked with pset locked, returns with pset unlocked */
+ 		processor->next_idle_short = SCHED(processor_balance)(processor, pset);
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++		for (int c = lsb_first(inti1_a55); c >= 0; c = lsb_next(inti1_a55, c)) {
++			sched_ipi_perform(processor_array[c], SCHED_IPI_IMMEDIATE);
++		}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+ 
+ 		new_thread = processor->idle_thread;
+ 	} while (new_thread == THREAD_NULL);
+@@ -3614,6 +3830,9 @@
+ 	assert(self == current_thread_volatile());
+ 	assert(thread != self);
+ 
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++	bergamota_inti1_catat(processor, thread, self);
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+ 	if (thread != THREAD_NULL) {
+ 		/*
+ 		 * Do the perfcontrol callout for context switch.
+@@ -5144,6 +5363,13 @@
+ 		preempt |= AST_PREEMPT;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++	/* a quantum that ran out does not ask for a preemption by itself; without one the thread would wait behind the work it should replace */
++	if (os_atomic_load(&bergamota_inti1_batas, relaxed) != 0 && bit_test(inti1_minta, processor->cpu_id)) {
++		preempt |= AST_PREEMPT;
++	}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
++
+ 	SCHED(processor_enqueue)(processor, thread, options);
+ 	sched_update_pset_load_average(pset, 0);
+ 
+@@ -5320,6 +5546,13 @@
+ 		processor = processor->processor_primary;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++	processor_t inti1 = bergamota_inti1_pilih(pset, processor, thread);
++	if (inti1 != PROCESSOR_NULL) {
++		return inti1;
++	}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
++
+ 	/*
+ 	 * Only consult platform layer if pset is active, which
+ 	 * it may not be in some cases when a multi-set system
+@@ -6247,6 +6480,13 @@
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++	bool inti1_pindah = bergamota_inti1_hindari(pset, processor, thread);
++	if (inti1_pindah && bit_test(inti1_minta, processor->cpu_id)) {
++		/* an interface thread waits for this core although an A55 may be idle: without AST_URGENT a thread in the kernel would keep it waiting */
++		return check_reason | AST_PREEMPT | AST_URGENT;
++	}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+ 	ast_t result = SCHED(processor_csw_check)(processor);
+ 	if (result != AST_NONE) {
+ 		return check_reason | result | (thread_is_eager_preempt(thread) ? AST_URGENT : AST_NONE);
+@@ -6260,6 +6500,11 @@
+ 	if (SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, check_reason)) {
+ 		return check_reason | AST_PREEMPT;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_BERGAMOTA)
++	if (inti1_pindah) {
++		return check_reason | AST_PREEMPT;
++	}
++#endif /* ARM64_BOARD_CONFIG_BERGAMOTA */
+ 
+ 	/*
+ 	 * Even though we could continue executing on this processor, a
