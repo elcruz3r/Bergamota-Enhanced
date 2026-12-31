@@ -1,0 +1,222 @@
+1182: less charging and less light when the battery is hot
+
+iOS's thermalmonitord has no controller for this model, so nothing protected the battery. From 42 C the charge current goes down (1000 mA, 500 mA at 45 C,
+25 mA at 48 C) and from 48 C the brightness slider gets a ceiling (75, 50 and 25 % of the light at 48, 51 and 54 C). Each step ends 2 C below its start.
+An unknown temperature never means more charging. All steps were seen on the phone with kern.bergamota_heat_add, which only adds to the temperature the
+steps see; at 48 C the battery took 17 mA. It does not cool the CPU or GPU, never switches the phone off, and does nothing while another system
+(recovery, fastboot) is charging. The limits are general ones for lithium cells, not from this battery's data sheet.
+
+--- a/bsd/dev/bergamota_charger.c
++++ b/bsd/dev/bergamota_charger.c
+@@ -86,9 +86,11 @@
+ #include <stdarg.h>
+ #include "bergamota_board.h"
+ #include "bergamota_spmi.h"
++#include "bergamota_panas.h"
+ 
+ extern kern_return_t thread_terminate(thread_t);
+ void bergamota_charger_start(void);
++extern int bergamota_battery_temp(int *centi);          /* BergamotaBattery.cpp; 0 = not known */
+ 
+ #define SC_SID                  2u
+ #define SC_START_DELAY_S        2u      /* 0248: was 20 s; until then the bootloader's ~25 mA input limit left boot on the battery */
+@@ -181,6 +183,11 @@
+ static unsigned sc_fcc_ma = SC_FCC_MA;
+ static bool sc_started;
+ static int sc_aiclrerun;                /* bergamotacharger_aiclrerun */
++static unsigned sc_heat;                /* SUHU-2: row of heat_rows in force */
++static int sc_heat_centi = -1;          /* the temperature it came from, -1 = not known */
++static int sc_heat_add;                 /* test: counted as this much hotter; it can only protect more */
++SYSCTL_INT(_kern, OID_AUTO, bergamota_heat_add, CTLFLAG_RW | CTLFLAG_LOCKED, &sc_heat_add, 0,
++    "test: 0..3000 centidegrees added to the battery temperature the heat steps see");
+ 
+ /* what the control did and may undo */
+ static struct {
+@@ -474,6 +481,7 @@
+ 		n = sc_cat(buf, size, n, " cap_icl_ma=%u cap_fcc_ma=%u writes=%u write_fails=%u applies=%u restores=%u why=%s",
+ 		    sc_icl_cap_ma, sc_fcc_ma, cs.writes, cs.write_fails, cs.applies, cs.restores,
+ 		    cs.why ? cs.why : "-");
++		n = sc_cat(buf, size, n, " heat=%u heat_c100=%d", sc_heat, sc_heat_centi);
+ 		n = sc_cat(buf, size, n, " aiclrerun=%d reruns=%u rerun_total=%u rerun_icl_ma=%d", sc_aiclrerun, cs.rr_n, cs.rr_total,
+ 		    cs.rr_have_icl ? (int)cs.rr_icl_ma : -1);
+ 	}
+@@ -586,6 +594,23 @@
+ 	    hi * SC_STEP_MA, lo * SC_STEP_MA, hi * SC_STEP_MA, r < 0 ? " (write failed)" : "");
+ }
+ 
++/* SUHU-2: the heat step for this tick; the light at once, the charge current in sc_control() */
++static void
++sc_heat_tick(void)
++{
++	int centi = 0, add = sc_heat_add;
++	bool known = bergamota_battery_temp(&centi) != 0;
++
++	centi += add < 0 ? 0 : add > 3000 ? 3000 : add;
++	unsigned next = heat_step(sc_heat, known, centi);
++	if (next != sc_heat) {
++		cs.event = true;
++	}
++	sc_heat = next;
++	sc_heat_centi = known ? centi : -1;
++	bergamota_bl_limit(heat_rows[next].light);
++}
++
+ /* returns the number of registers written (or -1 when a write failed) */
+ static int
+ sc_control(struct sc_snap *s)
+@@ -652,7 +677,7 @@
+ 		icl = SC_ICL_NO_AICL_MA;
+ 	}
+ 	cs.icl_sel = icl;
+-	unsigned fcc = sc_fcc_ma;
++	unsigned fcc = sc_fcc_ma < heat_rows[sc_heat].fcc_ma ? sc_fcc_ma : heat_rows[sc_heat].fcc_ma;
+ 	int wrote = 0, r;
+ 	uint8_t o_icl = s->icl_cfg, o_opt = s->icl_opt, o_load = s->load, o_fcc = s->fcc;
+ 	bool fail = false;
+@@ -744,6 +769,7 @@
+ 	}
+ 	for (;;) {
+ 		sc_read_all(&s);
++		sc_heat_tick();
+ 		int wrote = 0;
+ 		if (sc_mode == 2 && !cs.failed) {
+ 			wrote = sc_control(&s);
+@@ -760,6 +786,11 @@
+ 				sc_restore(&s, cs.why);
+ 			}
+ 		}
++		/* SUHU-2: also while sc_control() holds, settles or gave up for this boot: a hot battery gets less current, never more */
++		uint8_t most = (uint8_t)(heat_rows[sc_heat].fcc_ma / SC_STEP_MA);
++		if (sc_mode == 2 && sc_heat != 0 && s.core_ok && s.fcc > most) {
++			(void)sc_set(R_FCC, &s.fcc, most);
++		}
+ 		sc_started = true;
+ 		sc_publish(&s);
+ 		since_log += period;
+--- /dev/null
++++ b/bsd/dev/bergamota_panas.h
+@@ -0,0 +1,33 @@
++/*
++ * SUHU-2: what this kernel does about a hot battery (iOS's thermalmonitord has no controller for this model). Temperatures are the fuel
++ * gauge's, centidegrees C, already filtered by bsu_step() (SUHU-1). The sensor once read 4-5 C apart in two systems, so each step sits
++ * about that much below the limit it is meant for: 45 C full-rate charging, 50-53 C any charging. Charging first, the light second.
++ * Only FAST_CHARGE_CURRENT_CFG is lowered, never the input limit: with less input the phone itself runs from the battery (0225, 0226).
++ * 25 mA, not 0: the smallest step of the register whose meaning is known.
++ */
++#define HEAT_HYST       200             /* a step is left 2 C below where it was entered */
++static const struct { int enter; unsigned fcc_ma; int light; } heat_rows[] = {     /* light: ceiling of the slider position, 0..1000 */
++	{ 0, 2000, 1000 },
++	{ 4200, 1000, 1000 },
++	{ 4500, 500, 1000 },
++	{ 4800, 25, 866 },              /* 75 % of the WLED's current */
++	{ 5100, 25, 707 },              /* 50 % */
++	{ 5400, 25, 500 },              /* 25 % */
++};
++#define HEAT_LEVELS     (sizeof(heat_rows) / sizeof(heat_rows[0]))
++
++/* Next level. Temperature unknown: never a lower level than before, and at least 1 (half the charge current). */
++static inline unsigned
++heat_step(unsigned level, bool known, int centi)
++{
++	if (!known) {
++		return level > 1 ? level : 1;
++	}
++	while (level + 1 < HEAT_LEVELS && centi >= heat_rows[level + 1].enter) {
++		level++;
++	}
++	while (level > 0 && centi < heat_rows[level].enter - HEAT_HYST) {
++		level--;
++	}
++	return level;
++}
+--- a/bsd/dev/bergamota_spmi.c
++++ b/bsd/dev/bergamota_spmi.c
+@@ -752,6 +752,22 @@
+ 
+ /* The brightness slider for backboardd (it runs as mobile): BergamotaFramebuffer.cpp writes the WLED on its vsync timer. */
+ extern int bergamota_fb_bl(int permille);
++static volatile int bl_ask = -1, bl_max = 1000;         /* what backboardd last asked for; the ceiling */
++
++static int
++bl_apply(void)
++{
++	int ask = bl_ask, max = bl_max;
++	return ask < 0 ? 0 : bergamota_fb_bl(ask < max ? ask : max);
++}
++
++/* Called every charger tick: the framebuffer skips a level it already shows, and a tick puts right two writers that crossed. */
++void
++bergamota_bl_limit(int permille)
++{
++	bl_max = permille;
++	(void)bl_apply();
++}
+ 
+ static int
+ bl_sysctl SYSCTL_HANDLER_ARGS
+@@ -770,7 +786,11 @@
+ 	if (!kauth_cred_issuser(kauth_cred_get()) && strncmp(name, "backboardd", sizeof(name)) != 0) {
+ 		return EPERM;
+ 	}
+-	return v < 0 || v > 1000 ? EINVAL : bergamota_fb_bl(v) < 0 ? ENXIO : 0;
++	if (v < 0 || v > 1000) {
++		return EINVAL;
++	}
++	bl_ask = v;
++	return bl_apply() < 0 ? ENXIO : 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, bergamota_bl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, bl_sysctl, "I",
+     "read: WLED level 0..4095; write 0..1000: the brightness slider (bergamotabl=1)");
+--- a/bsd/dev/bergamota_spmi.h
++++ b/bsd/dev/bergamota_spmi.h
+@@ -15,6 +15,8 @@
+ int bergamota_spmi_write(unsigned sid, unsigned addr, const uint8_t *data, unsigned len);
+ /* Poco F1: unlock the seven PMI8998 charger registers of bergamota_spmi_write (bergamotacharger=2 only). */
+ void bergamota_spmi_charger_writes(void);
++/* SUHU-2: ceiling of the brightness slider, 0..1000; the slider's own value comes back when it is lifted */
++void bergamota_bl_limit(int permille);
+ /* Thread context: prepare a whitelisted write for later atomic use (0 ok). */
+ int bergamota_spmi_prepare_write(unsigned sid, unsigned addr);
+ /* Reset time: no more sleeping locks or mappings in this module. */
+--- a/iokit/Kernel/arm/BergamotaBattery.cpp
++++ b/iokit/Kernel/arm/BergamotaBattery.cpp
+@@ -19,6 +19,16 @@
+ #include "../../../bsd/dev/bergamota_suhu.h"
+ static int bergamota_batt_centi = BSU_FALLBACK;     /* what publish() says; written by the polling thread only */
+ static bool bergamota_batt_measured;
++/* SUHU-2: the same for bergamota_charger.c's heat steps, one word so a reader never sees half of it */
++#define BATT_UNKNOWN    (-100000)
++static volatile int bergamota_batt_known = BATT_UNKNOWN;
++extern "C" int bergamota_battery_temp(int *centi);
++extern "C" int
++bergamota_battery_temp(int *centi)
++{
++	*centi = bergamota_batt_known;
++	return *centi != BATT_UNKNOWN;
++}
+ static uint32_t bergamota_batt_jeita, bergamota_batt_jeita_comp;     /* read only: what the PMIC itself does about heat */
+ 
+ /*
+@@ -329,6 +339,11 @@
+ 	    !bergamota_spmi_read(sid, 0x1006, &charger);
+ 	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 122070u) / 1000000u) : 0;
+ 	valid = valid && mv >= 2800 && mv <= 4600;
++	static struct bsu temperature;
++	uint16_t rawTemperature = 0;
++	bool temperatureOk = readWord(0x4150, &rawTemperature, sid);
++	bergamota_batt_centi = bsu_step(&temperature, temperatureOk, rawTemperature, &bergamota_batt_measured);
++	bergamota_batt_known = bergamota_batt_measured ? bergamota_batt_centi : BATT_UNKNOWN;
+ 	/* 1138: a read can fail now and then (two equal samples needed while charging moves them): keep the last good
+ 	 * state instead of jumping to the 100 % fallback, which is only for a gauge that never answered */
+ 	static bool fg_seen;
+@@ -339,10 +354,6 @@
+ 		return;
+ 	}
+ 	fg_seen = true;
+-	static struct bsu temperature;
+-	uint16_t rawTemperature = 0;
+-	bool temperatureOk = readWord(0x4150, &rawTemperature, sid);
+-	bergamota_batt_centi = bsu_step(&temperature, temperatureOk, rawTemperature, &bergamota_batt_measured);
+ 	/* 0x4162-65 too cold, cold, hot, too hot (0.5 C, base -30); 0x1090-91 enable, float voltage cut (7.5 mV), 0x1092 current cut (25 mA) */
+ 	uint16_t w0, w1;
+ 	if (readWord(0x4162, &w0, sid) && readWord(0x4164, &w1, sid)) {

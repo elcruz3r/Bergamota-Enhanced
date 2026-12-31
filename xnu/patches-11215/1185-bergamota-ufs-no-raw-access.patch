@@ -1,0 +1,44 @@
+1185: refuse raw reads and writes of the UFS character devices
+
+read() on /dev/rufsroot0 handed a program's own addresses to the driver, whose memcpy() to them stops the kernel (PAN) while it holds the storage lock.
+It now returns ENOTSUP, and so does write(). File systems use the block device and are not affected.
+
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -826,19 +826,14 @@
+ 	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
++/*
++ * UFS-TOLAK: no raw access from programs. physio() would give bergamota_ufs_strategy() user addresses, and its memcpy()
++ * to them with PAN on stops the kernel with the UFS lock held. The file systems use the block device's strategy routine.
++ */
+ static int
+-bergamota_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
+-{
+-	return physio(bergamota_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
+-}
+-
+-static int
+-bergamota_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
++bergamota_ufs_rawio(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
+ {
+-	if (!su.writable) {
+-		return EROFS;
+-	}
+-	return physio(bergamota_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++	return ENOTSUP;
+ }
+ 
+ static const struct bdevsw bergamota_ufs_bdevsw = {
+@@ -854,8 +849,8 @@
+ static const struct cdevsw bergamota_ufs_cdevsw = {
+ 	.d_open       = bergamota_ufs_open,
+ 	.d_close      = bergamota_ufs_close,
+-	.d_read       = bergamota_ufs_read,
+-	.d_write      = bergamota_ufs_write,
++	.d_read       = bergamota_ufs_rawio,
++	.d_write      = bergamota_ufs_rawio,
+ 	.d_ioctl      = bergamota_ufs_cioctl,
+ 	.d_stop       = eno_stop,
+ 	.d_reset      = eno_reset,

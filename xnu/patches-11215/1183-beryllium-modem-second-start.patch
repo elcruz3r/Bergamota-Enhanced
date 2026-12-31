@@ -1,0 +1,133 @@
+1183: start the modem once more when it crashes right after its start
+
+In some starts the modem's firmware stops with "wdog or kernel error suspected" 1.7 to 3.1 s after it was released, and Wi-Fi was gone until the next
+restart. A crash within 5 s, before the WLAN data path exists, now tears the modem down and starts it a second time; only once. The sensor DSP waits until
+that window is over. Tried on the phone with a test kernel that stops the first modem on purpose: Wi-Fi was up after 62 s. Why it crashes is not known.
+
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -2140,8 +2140,19 @@
+ 	uint32_t last[8];
+ 	bool seen, ready, fatal;
+ 	uint64_t t0;
++	uint64_t fatal_ms;              /* how long the modem had been running when it reported the crash */
+ } mw;
+ 
++/*
++ * WIFI-2: about 1 start in 17 ends with "SFR Init: wdog or kernel error suspected." 1.7-3.1 s after the modem was released,
++ * between the MSA hyp-assign and the MSA ready indication. That modem is torn down and started once more (Linux restarts a
++ * crashed remoteproc too), only before the WLAN data path exists. The SLPI start waits until that window is over.
++ */
++#define MS_EARLY_MS     5000u
++static bool ms_second;                  /* this is the second start */
++static volatile bool ms_done;           /* the modem stage is over: nothing left to wait for */
++static uint32_t ms_stale;               /* what the crashed modem left in "slave-kernel" (fatal bit set) */
++
+ /* one poll of the modem's SMP2P item: prints every entry change, sets mw.ready / mw.fatal */
+ static void
+ ms_mpss_poll(void)
+@@ -2168,6 +2179,12 @@
+ 		}
+ 		name[16] = 0;
+ 		uint32_t v = smem_u32(e + 16);
++		if (ms_stale && strcmp(name, "slave-kernel") == 0) {
++			if (v == ms_stale) {
++				continue;       /* the new modem has not written it yet */
++			}
++			ms_stale = 0;
++		}
+ 		if (v == mw.last[k]) {
+ 			continue;
+ 		}
+@@ -2180,6 +2197,7 @@
+ 			}
+ 			if ((v & 1u) && !mw.fatal) {
+ 				mw.fatal = true;        /* crashed: not running, whatever came before */
++				mw.fatal_ms = ms_now_ms() - mw.t0;
+ 				printf("BERGAMOTA MSS: MPSS reported a fatal error\n");
+ 				ms_crash_reason();
+ 			}
+@@ -7533,6 +7551,15 @@
+ 	if (!ms_step(9, "SMP2P outbound item 428 + modem doorbell (first SMEM write)") || !ms_smp2p_out_setup()) {
+ 		goto done;
+ 	}
++	if (ms_second) {
++		if (!ms_smp2p_in("slave-kernel", &ms_stale)) {
++			ms_stale = 0;
++		}
++		if (ge_modem.desc) {            /* our two GLINK indices as on a cold start, before the modem reads them */
++			wl_wr(wl.smem, ge_modem.desc + 8, 0);
++			wl_wr(wl.smem, ge_modem.desc + 4, 0);
++		}
++	}
+ 	if (!ms_step(10, "read modem.mdt, build the metadata") || !ms_mdt_prepare()) {
+ 		goto done;
+ 	}
+@@ -7637,6 +7664,7 @@
+ 		return;
+ 	}
+ 	printf("BERGAMOTA MSS: mba.mbn %u bytes read from the modem partition\n", mba_len);
++again:
+ 
+ 	/*
+ 	 * Boot 34 froze in this copy when it ran after the MSS clocks and the alt reset deassert. Linux
+@@ -7689,7 +7717,7 @@
+ 	if (!ms_step(4, "AOSS QMP open + load_state on")) {
+ 		goto out;
+ 	}
+-	if (!ms_qmp_open() || !ms_qmp_send("{class: image, res: load_state, name: modem, val: on}")) {
++	if (!(ms.qmp_open || ms_qmp_open()) || !ms_qmp_send("{class: image, res: load_state, name: modem, val: on}")) {
+ 		goto out;
+ 	}
+ 	if (!ms_step(5, "RPMh ARC votes cx/mx/mss")) {
+@@ -7798,10 +7826,10 @@
+ 	}
+ out:
+ 	bergamota_log_sync();
++	bool early = wl.service && !ms_second && mw.fatal && mw.fatal_ms < MS_EARLY_MS && !wce.pool;
+ 	if (!(keep && (mpss == 1 ? running : alive))) {
+ 		ms_teardown();
+ 	}
+-	kfree_data(mba, mba_len);
+ 	if (ms_mdt) {
+ 		kfree_data(ms_mdt, ms_mdt_len);
+ 		ms_mdt = NULL;
+@@ -7810,6 +7838,20 @@
+ 		kfree_data(ms_meta, ms_meta_len);
+ 		ms_meta = NULL;
+ 	}
++	/* only when every region came back; the MPSS stays the modem's until the new MBA runs (ms_mpss_segments reclaims it) */
++	if (early && ipc.wlfw && ipc.rmtfs_perm == VMBIT(SCM_VMID_HLOS) && !ms.mba_assigned && !ms.scm_dead &&
++	    ms.mpss_perm == VMBIT(SCM_VMID_MSS_MSA)) {
++		printf("BERGAMOTA MSS: the modem crashed %llu ms after its start: starting it once more\n", mw.fatal_ms);
++		ms_second = true;
++		/* the mappings, the open QMP channel, mpss_perm and mpss_loading stay */
++		memset(ms.arc, 0, sizeof(ms.arc));
++		ms.snoc = ms.memnoc = ms.reset_out = ms.mnoc_set = ms.mpss_running = ms.smp2p_nego = ms.ssr_ack = false;
++		ms.vote_set = 0;
++		ms.smp2p_out = 0;
++		alive = running = false;
++		goto again;
++	}
++	kfree_data(mba, mba_len);
+ }
+ 
+ /* ---------------------------------------------------------------- stage 2: Bluetooth */
+@@ -9759,6 +9801,7 @@
+ 			thread_deallocate(thread);
+ 		}
+ 		wl_mss();
++		ms_done = true;
+ 	}
+ out:
+ 	(void)thread_terminate(current_thread());
+@@ -13368,7 +13411,8 @@
+ 		 * same time); give up waiting after 5 minutes and go ahead: the locks cover the rest */
+ 		printf("BERGAMOTA SLPI: Wi-Fi stage is on: waiting for the modem (MPSS ready, IPCRTR open)\n");
+ 		unsigned t = 0;
+-		while (t < 300 && !(mw.ready && ge_modem.open_acked)) {
++		while (t < 300 && !ms_done &&
++		    !(mw.ready && ge_modem.open_acked && !mw.fatal && ms_now_ms() - mw.t0 > MS_EARLY_MS)) {
+ 			wl_sleep(1000);
+ 			t++;
+ 		}

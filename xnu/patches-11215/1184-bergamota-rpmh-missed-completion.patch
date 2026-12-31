@@ -1,0 +1,81 @@
+1184: a finished power request is no longer taken for a timeout
+
+The driver believed that a request to the power controller had finished only if it had seen it running. A thread interrupted right after the trigger
+missed that; the request counted as lost and every later one was refused until the next restart, which left the phone without Wi-Fi and Bluetooth
+(seen once). Interrupts are now off until the request is seen running, for at most 20 us. If it still is not seen but the slot is idle and every command
+is acknowledged, only this request fails. No request is repeated. In a model of the hardware on a PC the old code was wrong in 102 of 3936 cases, the new
+one in none; that the one failure on the phone had this cause follows from its log and was not reproduced.
+
+--- a/bsd/dev/bergamota_rpmh.c
++++ b/bsd/dev/bergamota_rpmh.c
+@@ -66,6 +66,7 @@
+ #define RH_BCM          5u
+ #define RH_ARC_LEVELS   16u      /* RPMH_ARC_MAX_LEVELS */
+ #define RH_TIMEOUT_US   100000u
++#define RH_SEEN_US      20u      /* WIFI-3: longest wait with interrupts off */
+ 
+ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+ static bool rh_be;
+@@ -322,10 +323,18 @@
+ 	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) {
+ 		return EIO;
+ 	}
++	/*
++	 * WIFI-3: IRQ_STATUS never shows our bit (its source is masked above), so seeing the TCS run is the only proof that
++	 * CMD_STATUS is not the previous request's. A thread interrupted right after the trigger misses it, and a finished
++	 * vote then looked like a timeout: no interrupts until it was seen running, at most RH_SEEN_US.
++	 */
++	boolean_t ints = ml_set_interrupts_enabled(FALSE);
++	bool masked = true;
+ 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+ 	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
+-	bool done = false, progress = false;
+-	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
++	bool done = false, progress = false, ended = false;
++	unsigned us;
++	for (us = 0; us < RH_TIMEOUT_US; ++us) {
+ 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
+ 		idle = rh_read(rh_tcs, b + RH_STATUS);
+ 		bool complete = true;
+@@ -336,6 +345,11 @@
+ 		}
+ 		/* A fresh IRQ or observed execution transition excludes stale CMD_STATUS. */
+ 		progress |= idle == 0 || !complete;
++		ended = complete && idle && idle != 0xffffffffu;
++		if (masked && (progress || us >= RH_SEEN_US)) {
++			(void)ml_set_interrupts_enabled(ints);
++			masked = false;
++		}
+ 		if (idle && idle != 0xffffffffu && irq != 0xffffffffu &&
+ 		    ((irq & bit) || progress) && complete) {
+ 			done = true;
+@@ -343,13 +357,13 @@
+ 		}
+ 		delay(1);
+ 	}
+-	printf("BERGAMOTA RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
+-	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
+-	if (!done) {
++	printf("BERGAMOTA RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x polls=%u\n",
++	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2], us);
++	if (!done && !ended) {
+ 		printf("BERGAMOTA RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
+ 		return ETIMEDOUT;
+ 	}
+-	/* Proven completion: clear trigger before mode, then free only our commands. */
++	/* Nothing runs any more: clear trigger before mode, then free only our commands. */
+ 	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
+ 	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
+ 		return EIO;
+@@ -360,6 +374,11 @@
+ 		return EIO;
+ 	}
+ 	rh_poisoned = false;
++	if (!done) {
++		/* idle, every command acknowledged, never seen running: this vote is unknown, but nothing is left in the TCS */
++		printf("BERGAMOTA RPMH: never seen running; TCS%u freed, vote reported as failed\n", t);
++		return ETIMEDOUT;
++	}
+ 	printf("BERGAMOTA RPMH: ACTIVE vote complete (rail voltage requires hardware verification)\n");
+ 	return 0;
+ }

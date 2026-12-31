@@ -1,0 +1,96 @@
+1181: give iOS the battery's measured temperature
+
+It was a fixed 25 C. It now comes from the PMI8998 fuel gauge (0x4150). A reading outside -30..100 C is refused, a step of more than 5 C counts only when
+three polls in a row say so, and after 10 bad polls it is 25 C again, marked as an estimate. Seen on the phone: 44.35 to 43.35 C while cooling down.
+
+--- /dev/null
++++ b/bsd/dev/bergamota_suhu.h
+@@ -0,0 +1,38 @@
++/*
++ * SUHU-1: which battery temperature iOS gets. PMI8998 fuel gauge BATT_INFO 0x4150-51: 11 bits, quarter kelvin (Linux qpnp-fg-gen3.c,
++ * fg_get_battery_temp). Under load this PMIC now and then answers 00 or 01 for a byte; readWord() already wants two equal words in a row.
++ * On top: outside -30..100 C is refused, and a step of more than 5 C counts only when three polls in a row (30 s apart) say so.
++ * No good reading for 10 polls: 25 C again, marked as an estimate, as before SUHU-1.
++ */
++#define BSU_FALLBACK    2500            /* centidegrees C, what iOS expects */
++#define BSU_STEP        500
++#define BSU_LOST        10u
++#define BSU_AGREE       3u
++struct bsu { int centi, pending; bool known; unsigned waiting, bad; };
++
++static inline bool
++bsu_near(int a, int b)
++{
++	return a - b <= BSU_STEP && b - a <= BSU_STEP;
++}
++
++/* returns centidegrees C; *measured says whether it is the sensor's */
++static inline int
++bsu_step(struct bsu *s, bool ok, uint16_t raw, bool *measured)
++{
++	int c = (int)(raw & 0x7ffu) * 25 - 27315;
++	if (ok && c >= -3000 && c <= 10000) {
++		s->waiting = s->waiting && bsu_near(c, s->pending) ? s->waiting + 1 : 1;
++		s->pending = c;
++		s->bad = 0;
++		if (!s->known || bsu_near(c, s->centi) || s->waiting >= BSU_AGREE) {
++			s->centi = c;
++			s->known = true;
++			s->waiting = 0;
++		}
++	} else if (s->known && ++s->bad >= BSU_LOST) {
++		*s = (struct bsu){ 0 };
++	}
++	*measured = s->known;
++	return s->known ? s->centi : BSU_FALLBACK;
++}
+--- a/iokit/Kernel/arm/BergamotaBattery.cpp
++++ b/iokit/Kernel/arm/BergamotaBattery.cpp
+@@ -16,6 +16,10 @@
+ /* bsd/dev/bergamota_spmi.c */
+ extern "C" int bergamota_spmi_init(void);
+ extern "C" int bergamota_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++#include "../../../bsd/dev/bergamota_suhu.h"
++static int bergamota_batt_centi = BSU_FALLBACK;     /* what publish() says; written by the polling thread only */
++static bool bergamota_batt_measured;
++static uint32_t bergamota_batt_jeita, bergamota_batt_jeita_comp;     /* read only: what the PMIC itself does about heat */
+ 
+ /*
+  * Last published state of charge and charge current (positive = charging), for the framebuffer's on-screen
+@@ -217,12 +221,14 @@
+ 	putNumber("AppleRawMaxCapacity", 5020);
+ 	putNumber("DesignCapacity", 5020);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* iOS battery convention: centidegrees C; the fuel gauge's (SUHU-1), or 25 C when BergamotaBatteryTemperatureEstimated. */
++	putNumber("Temperature", (UInt32)bergamota_batt_centi);
+ 	putBool("BergamotaBatteryHardwareSampleValid", measured);
+ 	putBool("BergamotaBatteryCurrentValid", currentValid);
+ 	putBool("BergamotaBatterySOCEstimated", measured);
+-	putBool("BergamotaBatteryTemperatureEstimated", true);
++	putBool("BergamotaBatteryTemperatureEstimated", !bergamota_batt_measured);
++	putNumber("BergamotaBatteryJeita", bergamota_batt_jeita);
++	putNumber("BergamotaBatteryJeitaComp", bergamota_batt_jeita_comp);
+ 	putBool("BergamotaBatteryFallback", !measured);
+ 	putNumber("BergamotaBatteryPercent", percent);
+ 
+@@ -333,6 +339,18 @@
+ 		return;
+ 	}
+ 	fg_seen = true;
++	static struct bsu temperature;
++	uint16_t rawTemperature = 0;
++	bool temperatureOk = readWord(0x4150, &rawTemperature, sid);
++	bergamota_batt_centi = bsu_step(&temperature, temperatureOk, rawTemperature, &bergamota_batt_measured);
++	/* 0x4162-65 too cold, cold, hot, too hot (0.5 C, base -30); 0x1090-91 enable, float voltage cut (7.5 mV), 0x1092 current cut (25 mA) */
++	uint16_t w0, w1;
++	if (readWord(0x4162, &w0, sid) && readWord(0x4164, &w1, sid)) {
++		bergamota_batt_jeita = w0 | (uint32_t)w1 << 16;
++	}
++	if (readWord(0x1090, &w0, sid) && readWord(0x1092, &w1, sid)) {
++		bergamota_batt_jeita_comp = w0 | (uint32_t)w1 << 16;
++	}
+ 	/* qpnp-fg-gen3.c fg_get_msoc: DIV_ROUND_CLOSEST((msoc - 1) * 98, 253) + 1 */
+ 	unsigned percent = msoc == 255 ? 100 : msoc == 0 ? 0 :
+ 	    ((unsigned)(msoc - 1) * 98u + 126u) / 253u + 1u;
