@@ -1,0 +1,16 @@
+1172: honour com.apple.private.network.socket-delegate
+
+Programs that carry this entitlement (WebKit's network process, nsurlsessiond, geod, ...) may open connections on behalf of an app, as on an iPhone. News
+articles load now; before, they never got a network path.
+
+--- a/bsd/kern/bergamota_amfi.c
++++ b/bsd/kern/bergamota_amfi.c
+@@ -645,6 +645,8 @@
+ 	{ PRIV_SKYWALK_LOW_LATENCY_CHANNEL, "com.apple.private.skywalk.low-latency-channel" },
+ 	{ PRIV_SKYWALK_OBSERVE_ALL, "com.apple.private.skywalk.observe-all" },
+ 	{ PRIV_SKYWALK_OBSERVE_STATS, "com.apple.private.skywalk.observe-stats" },
++	/* WebKit's network process, nsurlsessiond, geod, weatherd...: traffic on behalf of another app (News articles never got a path) */
++	{ PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, "com.apple.private.network.socket-delegate" },
+ };
+ 
+ static int

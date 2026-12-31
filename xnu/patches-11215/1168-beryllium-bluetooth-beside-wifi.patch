@@ -1,0 +1,236 @@
+1168: Bluetooth beside the Wi-Fi service, and a faster modem start
+
+bergamotabt=1 now also works with bergamotawlan=5: the chip is brought up in its own thread after the first Wi-Fi scan (or after 120 s without one), so
+the two never compete for the RPMh mailbox. After its reset the patch sends a log packet of about 480 bytes on ACL handle 0x2edc; read as events, its
+bytes swallowed the answer behind it and Bluetooth was missing in about one start of three. It is skipped now. The register windows are mapped with
+ml_io_map_unmappable(), because the space behind ml_io_map() is nearly full by then.
+bergamotamsspace=MS: the debugging pauses between the modem's start steps, 1500 as before; 0 gives Wi-Fi and Bluetooth 28 s earlier.
+In use with AirPods. The chip's firmware files are Qualcomm's and are not part of this repository.
+
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -62,6 +62,7 @@
+ #include <sys/random.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+ extern kern_return_t thread_terminate(thread_t);
+ extern int bergamota_ufs_read_part(const char *name, uint64_t off, void *dst, uint64_t len);
+ extern int bergamota_ufs_part_size(const char *name, uint8_t *lun, uint64_t *bytes);
+@@ -588,7 +589,8 @@
+ 	unsigned xs_maxburst, xs_maxwords, xs_fifo_err, xs_garbage, xs_oversize, xs_ibs_wake, xs_ibs_wake_fail;
+ 	uint8_t bdaddr[6];              /* wanted BD_ADDR, most significant byte first */
+ 	unsigned stage, delay_s;
+-	int sleep_chan;
++	int sleep_chan, bt_chan;
++	thread_t bt_thread;             /* bergamotawlan=5 bergamotabt=1: Bluetooth beside the Wi-Fi service */
+ 	bool started;
+ 	bool service;                   /* bergamotawlan=5: the WLAN service (every Wi-Fi gate on, no hold, no teardown) */
+ } wl;
+@@ -626,7 +628,8 @@
+ {
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+-	(void)assert_wait_deadline(&wl.sleep_chan, THREAD_UNINT, deadline);
++	/* Wi-Fi traffic wakes sleep_chan: it must not cut the Bluetooth power-up delays short */
++	(void)assert_wait_deadline(wl.bt_thread == current_thread() ? &wl.bt_chan : &wl.sleep_chan, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+@@ -634,25 +637,25 @@
+ wl_map(void)
+ {
+ 	if (!wl.gcc) {
+-		wl.gcc = ml_io_map(WL_GCC_PA, WL_GCC_SIZE);
++		wl.gcc = ml_io_map_unmappable(WL_GCC_PA, WL_GCC_SIZE, VM_WIMG_IO);
+ 	}
+ 	if (!wl.tlmm) {
+-		wl.tlmm = ml_io_map(WL_TLMM_E_PA, 0x50000);
++		wl.tlmm = ml_io_map_unmappable(WL_TLMM_E_PA, 0x50000, VM_WIMG_IO);
+ 	}
+ 	if (!wl.se) {
+-		wl.se = ml_io_map(WL_SE6_PA, 0x4000);
++		wl.se = ml_io_map_unmappable(WL_SE6_PA, 0x4000, VM_WIMG_IO);
+ 	}
+ 	if (!wl.smmu) {
+-		wl.smmu = ml_io_map(WL_SMMU_PA, 0x1000 + 0x1000);   /* global space: SMR 0x800, S2CR 0xc00 */
++		wl.smmu = ml_io_map_unmappable(WL_SMMU_PA, 0x1000 + 0x1000, VM_WIMG_IO);   /* global space: SMR 0x800, S2CR 0xc00 */
+ 	}
+ 	if (!wl.smem) {
+-		wl.smem = ml_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
++		wl.smem = ml_io_map_unmappable(WL_SMEM_PA, WL_SMEM_SIZE, VM_WIMG_IO);
+ 	}
+ 	if (!wl.mutex) {
+-		wl.mutex = ml_io_map(WL_MUTEX_PA, 0x4000);
++		wl.mutex = ml_io_map_unmappable(WL_MUTEX_PA, 0x4000, VM_WIMG_IO);
+ 	}
+ 	if (!wl.wrap) {
+-		wl.wrap = ml_io_map(WL_QUP0_PA, 0x1000);        /* optional: version only */
++		wl.wrap = ml_io_map_unmappable(WL_QUP0_PA, 0x1000, VM_WIMG_IO);        /* optional: version only */
+ 	}
+ 	return wl.gcc && wl.tlmm && wl.se && wl.smmu && wl.smem && wl.mutex;
+ }
+@@ -1054,6 +1057,7 @@
+  * bergamotatftp=1, the pd-mapper with bergamotapdm=1).
+  */
+ static int ms_step_max = 99;
++static unsigned ms_pace = 1500;          /* bergamotamsspace=MS: those 1.5 s; 0 = no pauses (28 s faster to Wi-Fi and Bluetooth) */
+ 
+ /* 1154: the modem and the SLPI threads share the SMEM allocator, the AOSS QMP mailbox and the SCM assign buffer */
+ static LCK_GRP_DECLARE(ms_lck_grp, "bergamota_ms");
+@@ -1066,7 +1070,7 @@
+ {
+ 	printf("BERGAMOTA MSS: step %d: %s\n", n, what);
+ 	bergamota_log_sync();
+-	wl_sleep(1500);
++	wl_sleep(ms_pace);
+ 	if (n > ms_step_max) {
+ 		printf("BERGAMOTA MSS: stopping before step %d (bergamotamssstep=%d)\n", n, ms_step_max);
+ 		bergamota_log_sync();
+@@ -7567,6 +7571,7 @@
+ 	gate = wl_gate("bergamotamss");
+ 	keep = wl_gate("bergamotamsskeep");
+ 	(void)PE_parse_boot_argn("bergamotamssstep", &ms_step_max, sizeof(ms_step_max));
++	(void)PE_parse_boot_argn("bergamotamsspace", &ms_pace, sizeof(ms_pace));
+ 	mpss = wl_gate("bergamotampss");
+ 	ms.mpss_perm = VMBIT(SCM_VMID_HLOS);
+ 	if (gate != 1) {
+@@ -7622,22 +7627,22 @@
+ 	printf("BERGAMOTA MSS: 3a: MBA carve-out %#llx+%#x mapped write-combined at %#lx; next: read word 0\n",
+ 	    MSS_MBA_PA, MSS_MBA_SIZE, (unsigned long)mba_va);
+ 	bergamota_log_sync();
+-	wl_sleep(1500);
++	wl_sleep(ms_pace);
+ 	uint32_t w0 = *(volatile uint32_t *)mba_va;
+ 	printf("BERGAMOTA MSS: 3b: word 0 reads %#x; next: write word 0\n", w0);
+ 	bergamota_log_sync();
+-	wl_sleep(1500);
++	wl_sleep(ms_pace);
+ 	*(volatile uint32_t *)mba_va = *(const uint32_t *)mba;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	printf("BERGAMOTA MSS: 3c: word 0 written, reads back %#x (want %#x); next: copy in 64 KiB pieces\n",
+ 	    *(volatile uint32_t *)mba_va, *(const uint32_t *)mba);
+ 	bergamota_log_sync();
+-	wl_sleep(1500);
++	wl_sleep(ms_pace);
+ 	for (uint32_t off = 0; off < mba_len; off += 0x10000u) {
+ 		uint32_t n = mba_len - off < 0x10000u ? mba_len - off : 0x10000u;
+ 		printf("BERGAMOTA MSS: 3d: copy %#x+%#x\n", off, n);
+ 		bergamota_log_sync();
+-		wl_sleep(300);
++		wl_sleep(ms_pace / 5);
+ 		memcpy((void *)(mba_va + off), (const uint8_t *)mba + off, n);
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 	}
+@@ -8291,6 +8296,38 @@
+ 		wl_xport_feed(b);
+ 		return;
+ 	}
++	/*
++	 * After the reset the patch sends its own log as one ACL packet on handle 0x2edc (Linux: QCA_DEBUG_HANDLE), about
++	 * 480 bytes that contain 0x04 and 0xfc..0xfe: read as events they swallowed the Read BD_ADDR reply behind it.
++	 * States 4..8 = 02 | dc | 2e | length low | length high, payload; anything else is not the log: resync on b.
++	 */
++	if (wl.rx_st >= 4) {
++		if ((wl.rx_st == 4 && b == 0xdc) || (wl.rx_st == 5 && b == 0x2e)) {
++			wl.rx_st++;
++			return;
++		}
++		if (wl.rx_st == 6) {
++			wl.rx_left = b;
++			wl.rx_st = 7;
++			return;
++		}
++		if (wl.rx_st == 7) {
++			wl.rx_left |= (unsigned)b << 8;
++			wl.rx_st = wl.rx_left ? 8 : 0;
++			return;
++		}
++		if (wl.rx_st == 8) {
++			if (--wl.rx_left == 0) {
++				wl.rx_st = 0;
++			}
++			return;
++		}
++		wl.rx_st = 0;
++	}
++	if (wl.rx_st == 0 && b == 0x02) {
++		wl.rx_st = 4;
++		return;
++	}
+ 	if (wl.rx_st == 0 && b >= IBS_WAKE_ACK && b <= IBS_SLEEP_IND) {
+ 		const char *n = b == IBS_WAKE_ACK ? "WAKE_ACK" : b == IBS_WAKE_IND ? "WAKE_IND" : "SLEEP_IND";
+ 		if (b == IBS_SLEEP_IND) {
+@@ -9438,7 +9475,7 @@
+ {
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
+-	(void)assert_wait_deadline(&wl.sleep_chan, THREAD_UNINT, deadline);
++	(void)assert_wait_deadline(&wl.bt_chan, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+@@ -9552,7 +9589,10 @@
+ 	}
+ 	wl_baud_plan();
+ 	for (n = 0; n < sizeof(wl_bt_rails) / sizeof(wl_bt_rails[0]); n++) {
+-		err = bergamota_rpmh_vreg_set(wl_bt_rails[n].res, wl_bt_rails[n].mv, true);
++		/* the RPMh mailbox is shared (GPU, CPU, modem) and answers EBUSY instead of waiting */
++		for (unsigned i = 0; (err = bergamota_rpmh_vreg_set(wl_bt_rails[n].res, wl_bt_rails[n].mv, true)) == EBUSY && i < 100; i++) {
++			wl_sleep(2);
++		}
+ 		printf("BERGAMOTA WLAN: rail %s %u mV -> %d\n", wl_bt_rails[n].res, wl_bt_rails[n].mv, err);
+ 		if (err) {
+ 			goto out_restore;
+@@ -9639,6 +9679,29 @@
+ 
+ /* ---------------------------------------------------------------- thread */
+ 
++/*
++ * Bluetooth beside the Wi-Fi service. It starts after the first Wi-Fi scan: by then the modem boot is over and
++ * wf_rails() has its votes, so the two bring-ups never meet in the RPMh mailbox (an EBUSY there would cost the Wi-Fi).
++ * Without Wi-Fi (failed, or no scan within 120 s) it starts anyway: the Bluetooth side does not need the modem.
++ */
++static void
++wl_bt_thread(void *arg, wait_result_t wr)
++{
++	unsigned t = 0;
++
++	(void)arg;
++	(void)wr;
++	wl.bt_thread = current_thread();
++	while (t < 120000 && wf.state != WS_SCAN_DONE && wf.state != WS_FAILED) {
++		wl_sleep(100);
++		t += 100;
++	}
++	printf("BERGAMOTA BT: bring-up beside the Wi-Fi service after %u ms, Wi-Fi state: %s\n", t, wf_state_name[wf.state]);
++	wl_bt();                        /* does not return while the transport is up */
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void
+ wl_thread(void *arg, wait_result_t wr)
+ {
+@@ -9656,6 +9719,10 @@
+ 	} else if (wl.stage == 3) {
+ 		wl_inventory();
+ 	} else if (wl.stage == 4 || wl.stage == 5) {
++		thread_t thread;
++		if (wl.bt_hci && kernel_thread_start(wl_bt_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
+ 		wl_mss();
+ 	}
+ out:
+@@ -13326,8 +13393,8 @@
+ 	(void)PE_parse_boot_argn("bergamotabtsk", &wl.bt_sk, sizeof(wl.bt_sk));             /* 1: also register com.apple.uart.sk.bluetooth */
+ 	(void)PE_parse_boot_argn("bergamotabtlog", &wl.bt_log, sizeof(wl.bt_log));
+ 	(void)PE_parse_boot_argn("bergamotabtaddr", &wl.bt_setaddr, sizeof(wl.bt_setaddr));
+-	if (wl.bt_hci && stage != 2) {
+-		printf("BERGAMOTA BT: bergamotabt=1 needs bergamotawlan=2 (the BT stage): ignored\n");
++	if (wl.bt_hci && stage != 2 && stage != 5) {
++		printf("BERGAMOTA BT: bergamotabt=1 needs bergamotawlan=2 (Bluetooth only) or 5 (with Wi-Fi): ignored\n");
+ 		wl.bt_hci = 0;
+ 	}
+ 	wl.bt_nvmdelay = 10;            /* ms after the NVM; Linux: 0 (10 ms only between patch and NVM) */

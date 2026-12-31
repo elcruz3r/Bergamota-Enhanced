@@ -1,0 +1,54 @@
+1169: Wi-Fi scan: the channel is the one the access point announces
+
+2.4 GHz channels overlap, so a beacon is also received on the neighbours of its channel and was stored with the wrong one. Take the DS Parameter Set,
+else HT Operation.
+
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -4801,6 +4801,25 @@
+ 	}
+ }
+ 
++/*
++ * 2.4 GHz channels overlap, so a beacon is also heard on the neighbours of its channel. The AP names its own:
++ * DS Parameter Set (3), else the primary channel of HT Operation (61). 0 = not announced.
++ */
++static uint16_t
++scan_announced_mhz(const uint8_t *ie, uint32_t len)
++{
++	uint8_t ch = 0;
++	for (uint32_t o = 0; o + 2 <= len && o + 2u + ie[o + 1] <= len; o += 2u + ie[o + 1]) {
++		if (ie[o + 1] >= 1 && (ie[o] == 3 || (ie[o] == 61 && ch == 0))) {
++			ch = ie[o + 2];
++			if (ie[o] == 3) {
++				break;
++			}
++		}
++	}
++	return ch == 0 || ch > 14 ? 0 : (uint16_t)(ch == 14 ? 2484 : 2407 + 5 * ch);
++}
++
+ /* MGMT_RX (tag 44 header: channel, snr, rate, phy mode, buf_len, status, rssi[4]; tag 17: the 802.11 frame) */
+ static void
+ scan_mgmt_rx(const uint8_t *t, uint32_t len)
+@@ -4838,6 +4857,10 @@
+ 	scan.beacons++;
+ 	uint16_t mhz = hd[0] > 196 ? (uint16_t)hd[0] : (uint16_t)(hd[0] == 14 ? 2484 : hd[0] <= 13 ? 2407 + 5 * hd[0] :
+ 	    5000 + 5 * hd[0]);
++	uint16_t announced = mhz <= 2484 ? scan_announced_mhz(fr + 36, frl - 36) : 0;
++	if (announced) {
++		mhz = announced;
++	}
+ 	int rssi = (int)hd[1] - 95;
+ 	const uint8_t *bssid = fr + 16;
+ 	if (!scan_ie && !(scan_ie = kalloc_data(SCAN_MAX_BSS * BERGAMOTA_WLAN_IE_MAX, Z_WAITOK | Z_ZERO))) {
+@@ -4848,6 +4871,9 @@
+ 		if (memcmp(scan.bss[k].bssid, bssid, 6) == 0) {
+ 			scan.bss[k].rssi = (int8_t)MAX(-128, MIN(127, rssi));   /* the latest signal */
+ 			scan.bss[k].seen = scan.count;
++			if (announced) {
++				scan.bss[k].mhz = announced;    /* the AP may have moved */
++			}
+ 			lck_mtx_unlock(&scan_lock);
+ 			return;
+ 		}
