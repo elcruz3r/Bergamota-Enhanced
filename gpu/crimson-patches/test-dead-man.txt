@@ -1,0 +1,10 @@
+bad start 1: state(1,0) GPU
+bad start 2: state(2,0) GPU
+bad start 3: state(3,0) GPU
+bad start 4: log[4 bad starts: stock this once] state(0,1) NO-GPU
+bad start 5: log[4 bad starts: stock this once] state(0,1) NO-GPU
+12 times opened and closed at once: GGG-GGG-GGG-
+trip of an app: log[DEAD-MAN%s: %s: writing %s an] exit(0)
+trip of backboardd: log[DEAD-MAN%s: %s: writing %s an] file(/private/var/tmp/crimson-bb.off) exit(0)
+watch, GPU healthy: 0,1@4 
+watch, GPU lost at second 6: 0,1@4 exit(0)
