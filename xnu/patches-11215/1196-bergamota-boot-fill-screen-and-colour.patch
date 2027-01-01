@@ -1,0 +1,135 @@
+1196: the boot fill in the chosen colour, and over the whole screen
+
+Boot-args, both changed by Enxerto to fit the chosen look: bergamotafb_isi=1 fills the whole screen instead of the 18, bergamotafb_warna=0xRRGGBB is the
+colour. Enxerto only changes them where the payload already has bergamotafb_isi=0 and bergamotafb_warna=0xd7e98a; without them everything stays as in
+1164. The kernel's numfill.h has more in it than enxerto/numfill.h from here on. Seen on the phone in two looks and two starts.
+
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -991,7 +991,6 @@
+ #define BOOTFILL_X1	1063
+ #define BOOTFILL_TOP	696
+ #define BOOTFILL_BOT	1280
+-#define BOOTFILL_SIZE	((BOOTFILL_X1 - BOOTFILL_X0) * (BOOTFILL_BOT - BOOTFILL_TOP))
+ 
+ /*
+  * BOOT-4: with iOS's first swap the boot picture moves to a second pipe above ABL's (as the HUD layer does) and hides iOS's own boot
+@@ -1013,32 +1012,46 @@
+ {
+ 	static uint8_t *mask;
+ 	static uint64_t t0;
+-	static int row = BOOTFILL_TOP;
++	static int row;
+ 	static uint32_t solid, was = NF_BOOT;
+ 	static bool done;
++	static int x0 = BOOTFILL_X0, x1 = BOOTFILL_X1, top = BOOTFILL_TOP, bot = BOOTFILL_BOT, penuh;
++	static uint32_t warna = NF_LIME & 0xffffff;
+ 
+ 	if (done) {
+ 		return;
+ 	}
+ 	if (t0 == 0) {
+ 		t0 = now;
++		PE_parse_boot_argn("bergamotafb_isi", &penuh, sizeof(penuh));
++		PE_parse_boot_argn("bergamotafb_warna", &warna, sizeof(warna));
++		penuh = penuh == 1;             /* 1 is all that is known here; anything else is the 18 */
++		if (penuh) {
++			x0 = top = 0;
++			x1 = 1080;
++			bot = 2246;
++		}
++		row = top;
+ 		if (!stop && w == 1080 && h == 2246) {
+-			mask = (uint8_t *)IOMallocData(BOOTFILL_SIZE);
++			mask = (uint8_t *)IOMallocData((x1 - x0) * (bot - top));
+ 		}
+ 	}
+ 	uint32_t ms = (uint32_t)(bergamota_abs_us(now - t0) / 1000);
+-	if (!stop && mask != NULL && row < BOOTFILL_BOT) {
+-		int end = row + 16 < BOOTFILL_BOT ? row + 16 : BOOTFILL_BOT;    /* a slice a tick: uncached reads */
+-		solid += nf_scan(px, (int)(stride / 4), BOOTFILL_X0, BOOTFILL_X1, BOOTFILL_TOP, BOOTFILL_BOT, row, end, mask);
++	if (!stop && mask != NULL && row < bot) {
++		int end = row + 16 < bot ? row + 16 : bot;    /* a slice a tick: uncached reads */
++		solid += nf_scan_isi(px, (int)(stride / 4), x0, x1, top, bot, row, end, mask, penuh);
+ 		row = end;
+-		if (row < BOOTFILL_BOT || solid > 100000) {
+-			bergamota_bf.ours = row >= BOOTFILL_BOT;
++		if (row < bot || solid > 100000) {
++			bergamota_bf.ours = row >= bot;
+ 			return;
+ 		}
+ 	} else if (!stop && mask != NULL && was < 1000) {
+ 		uint32_t p = nf_curve(ms);
++		if (penuh && p > was + 6) {
++			p = was + 6;            /* looking at the whole screen took 2 s: catch up without a jump */
++		}
+ 		if (p >= was + 2 || p == 1000) {
+-			nf_fill_mask(px, (int)(stride / 4), BOOTFILL_X0, BOOTFILL_X1, BOOTFILL_TOP, BOOTFILL_BOT, mask, was, p);
++			nf_fill_isi(px, (int)(stride / 4), x0, x1, top, bot, mask, was, p, penuh, warna);
+ 			was = p;
+ 		}
+ 		return;
+@@ -1048,7 +1061,7 @@
+ 	done = true;
+ 	IOLog("BERGAMOTA FB: boot fill ended after %u ms at %u permille, %u solid pixels\n", ms, was, solid);
+ 	if (mask != NULL) {
+-		IOFreeData(mask, BOOTFILL_SIZE);
++		IOFreeData(mask, (x1 - x0) * (bot - top));
+ 		mask = NULL;
+ 	}
+ }
+--- a/iokit/Kernel/arm/numfill.h
++++ b/iokit/Kernel/arm/numfill.h
+@@ -93,6 +93,52 @@
+ 	}
+ }
+ 
++/*
++ * The same with the fill's colour, and `penuh`: not the dim numerals but the ground itself fills, and the light text on it turns dark.
++ * There a mask byte is 1 for the ground and up to 16 for text (its blend weight + 1).
++ */
++static inline unsigned nf_scan_isi(const volatile uint32_t *fb, int stride_px, int x0, int x1, int top, int bot, int row0, int row1, uint8_t *mask, int penuh)
++{
++	unsigned n = 0;
++
++	if (!penuh)
++		return nf_scan(fb, stride_px, x0, x1, top, bot, row0, row1, mask);
++	for (int y = row0; y < row1; y++)
++		for (int x = x0; x < x1; x++) {
++			uint32_t p = fb[(long)y * stride_px + x];
++			int a = ((int)(p >> 8 & 255) - 0x0b) * 15 / (0xf4 - 0x0b);
++			mask[(long)(y - top) * (x1 - x0) + x - x0] = nf_on(x, y, top, bot, NF_BOOT) ? 0 : (uint8_t)(1 + (a < 0 ? 0 : a > 15 ? 15 : a));
++			n += (p & 0xffffff) == (NF_GROUND & 0xffffff);
++		}
++	return n;
++}
++
++static inline uint32_t nf_antara(uint32_t p, uint32_t q, int a, int n)	/* a / n of the way from p to q */
++{
++	uint32_t c = 0xff000000U;
++
++	for (int s = 0; s < 24; s += 8)
++		c |= (uint32_t)((int)(p >> s & 255) + ((int)(q >> s & 255) - (int)(p >> s & 255)) * a / n) << s;
++	return c;
++}
++
++static inline void nf_fill_isi(volatile uint32_t *fb, int stride_px, int x0, int x1, int top, int bot, uint8_t *mask, unsigned was, unsigned now, int penuh, uint32_t warna)
++{
++	int y0 = bot - (int)((unsigned)(bot - top + NF_BAND) * now / 1000);
++	int y1 = bot - (int)((unsigned)(bot - top + NF_BAND) * was / 1000) + NF_BAND;
++
++	for (int y = y0 > top ? y0 : top; y < bot && y < y1; y++) {
++		uint8_t *m = mask + (long)(y - top) * (x1 - x0);
++		for (int x = x0; x < x1; x++, m++) {
++			int a = *m;
++			if (!a || !nf_on(x, y, top, bot, now))
++				continue;
++			*m = 0;
++			fb[(long)y * stride_px + x] = penuh ? nf_antara(warna, NF_GROUND, a - 1, 15) : nf_antara(NF_GROUND, warna, a, 19);
++		}
++	}
++}
++
+ /* Permille shown `ms` after the kernel's display driver started. iOS draws first about 32 s in; slower near the end, so
+  * a slow boot does not stand at full for long. An estimate, not real progress. */
+ static inline unsigned nf_curve(unsigned ms)

@@ -1,0 +1,63 @@
+1195: Wi-Fi power save while the screen is dark
+
+The firmware's own power save is switched on when the screen goes dark and off when it lights up. kern.bergamota_wlan_ps: 0 off, 1 on, 2 (default) on
+while dark; it can be changed while iOS runs. Seen on the phone with a dark screen: no disconnects, 60 of 60 pings answered within 0.16 s, and after the
+screen was opened data came 0.07 s later than without it. That it makes the battery last longer is not proven: two measurements pointed that way, a
+third was spoiled. Another router may behave differently.
+
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -60,6 +60,7 @@
+ #include "bergamota_wlan_frames.h"
+ #include "bergamota_wpa.h"
+ #include <sys/random.h>
++#include <sys/sysctl.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+@@ -5883,6 +5884,7 @@
+ 	uint32_t start_status;
+ 	unsigned keys_step;
+ 	bool key_pending[2];            /* pairwise, group */
++	bool ps;                        /* power save as last sent */
+ 	uint8_t ptk[16], gtk[16];
+ 	unsigned gtk_idx;
+ 	int eapol_msdu;                 /* msdu id of the last EAPOL frame sent, -1 = none in flight */
+@@ -5914,6 +5916,15 @@
+ static void sta_set_state(int s);
+ static void scan_again(void);
+ static void sta_fail(int result, const char *why);
++
++static int wlan_ps = 2;
++SYSCTL_INT(_kern, OID_AUTO, bergamota_wlan_ps, CTLFLAG_RW | CTLFLAG_LOCKED, &wlan_ps, 0, "Wi-Fi power save: 0 off, 1 on, 2 on while the screen is dark");
++
++static bool
++sta_ps_wanted(void)
++{
++	return wlan_ps == 1 || (wlan_ps == 2 && bergamota_fb_dark());
++}
+ 
+ /* ---- WMI command queue ---- */
+ static bool
+@@ -6627,6 +6638,7 @@
+ 			uint8_t c[32];
+ 			uint32_t v[2] = { 0, 0 };
+ 			sta_wmi(c, scan_cmd(c, 0x9001, 108, v, 8), "power save off");
++			sta.ps = false;
+ 			sta_vdev_param(0x03, sta.beacon_int, "beacon interval");
+ 			sta_vdev_param(0x19, sta.mgmt_rate, "management rate");
+ 			uint32_t p[4] = { 0, 0, 0, 0 };
+@@ -6720,6 +6732,13 @@
+ 			sta.key_pending[1] = false;
+ 			sta.keys_step = 2;
+ 			printf("BERGAMOTA WLAN sta: group key %u installed (rekey %u)\n", sta.gtk_idx, sta.wpa.rekeys);
++		} else if (sta.wq_n == 0 && sta.ps != sta_ps_wanted()) {
++			uint8_t c[32];
++			uint32_t v[2] = { 0, !sta.ps };
++			if (sta_wmi(c, scan_cmd(c, 0x9001, 108, v, 8), "power save")) {
++				sta.ps = !sta.ps;
++				printf("BERGAMOTA WLAN sta: power save %s\n", sta.ps ? "on" : "off");
++			}
+ 		}
+ 		break;
+ 	case ST_DOWN: {
