@@ -9,6 +9,7 @@
 #include "bergamota.h"
 #include "charge.h"
 #include "charge_mode.h"
+#include "tema.h"
 #include "charger.h"
 #include "console.h"
 #include "fastboot.h"
@@ -295,7 +296,7 @@ static void fastboot_failed(const char *why)
 	struct sb nb = { notice_buf, 0, sizeof notice_buf };
 
 	notice_buf[0] = 0;
-	sb_str(&nb, "fastboot stopped: ");
+	sb_str(&nb, tema == TEMA_KLASIK ? "fastboot stopped: " : "Fastboot berhenti: ");
 	sb_str(&nb, why ? why : "?");
 	charge_ui_notice(notice_buf, FBUI_ERR_COLOR);
 	draw_diag();
@@ -305,7 +306,7 @@ static void enter_fastboot(uintptr_t dtb)
 {
 	const char *why;
 
-	charge_ui_notice("Starting fastboot...", TEXT);
+	charge_ui_notice(tema == TEMA_KLASIK ? "Starting fastboot..." : "Memulai fastboot", TEXT);
 	usb_power_up();
 	why = bergamota_fastboot(dtb, 0);	/* returns only when it could not start / ended */
 	redraw();
@@ -323,25 +324,28 @@ static int key_dark, proc_was;	/* switched off with the key; the last bg_status.
 static int up_n = 2;		/* samples in a row with Volume Up down; it counts at the second, once per press */
 
 /* Volume Up: charging -> info -> (log, unless iOS shut down by itself) -> charging. Apart from the other keys, so that a bad reading of it cannot disturb them. */
-static void volup_step(uint64_t t)
+static int volup_step(uint64_t t)
 {
 	if (!pmic_volup()) {
 		up_n = 0;
-		return;
+		return BG_STAY;
 	}
 	if (up_n >= 2 || ++up_n < 2)
-		return;
+		return BG_STAY;
 	last_input = t;
 	if (!screen_on)
 		wake();
 	else if (bg_status.kind == FB_ST_RUN)
-		return;			/* the laptop's job keeps the screen */
+		return BG_STAY;		/* the laptop's job keeps the screen */
+	else if (tema != TEMA_KLASIK)
+		return BG_MENU;		/* the info page is in there */
 	else if (page == 2 || (page && !bg_info.show))
 		redraw();
 	else if (page || bergamota_info()) {
 		page++;
 		bergamota_compose(g_dtb, draw_page);
 	}
+	return BG_STAY;
 }
 
 /* One pass, at most every POLL_MS and without waiting: USB is served between two calls (bergamota.h). */
@@ -367,10 +371,20 @@ static int charge_step(int op)
 			charge_ui_update(&view);
 		return BG_STAY;
 	}
+	if (op == BG_GAMBAR) {
+		up_n = 2;		/* a key that is still down is no press here */
+		held = PMIC_KEY_POWER | PMIC_KEY_VOLDN;
+		pw = vd = raw_prev = stable = 0;
+		last_input = last_cable = t;
+		if (screen_on || !pixel_blank)
+			redraw();
+		return BG_STAY;
+	}
 	if (t - last_poll < POLL_MS)
 		return BG_STAY;
 	last_poll = t;
-	volup_step(t);
+	if (volup_step(t) == BG_MENU)
+		return BG_MENU;
 
 	/* keys: a new state counts after two equal samples (40 ms) */
 	unsigned raw = pmic_keys();
@@ -378,7 +392,7 @@ static int charge_step(int op)
 		if (++key_errs >= 5 && !keys_ok && !no_keys_told) {
 			/* no input possible: keep the screen on and tell the user how to leave */
 			no_keys_told = 1;
-			charge_ui_notice("keys unavailable: hold Power 10 s to restart", FBUI_ERR_COLOR);
+			charge_ui_notice(tema == TEMA_KLASIK ? "keys unavailable: hold Power 10 s to restart" : "Tombol tidak terbaca. Tahan Power 10 detik untuk restart", FBUI_ERR_COLOR);
 		}
 	} else {
 		held &= raw;
@@ -419,7 +433,7 @@ static int charge_step(int op)
 			if (fastboot)
 				return BG_FASTBOOT;
 			if (pw && t - pw_t0 >= HOLD_MS) {
-				charge_ui_notice("Starting iOS...", TEXT);
+				charge_ui_notice(tema == TEMA_KLASIK ? "Starting iOS..." : "Menyalakan iOS", TEXT);
 				return BG_QUIT;
 			}
 		}

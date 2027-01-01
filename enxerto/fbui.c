@@ -6,6 +6,7 @@
 #include "artdraw.h"
 #include "console.h"
 #include "fbui.h"
+#include "tema.h"
 
 #define IN_X		96
 #define IN_W		(FB_W - 2 * IN_X)
@@ -89,6 +90,13 @@ static void draw_bar(int permille)
 void fbui_init(const char *entry)
 {
 	enum art_image num = art_ios_numerals();
+	if (tema != TEMA_KLASIK) {
+		tema_ulang();
+		con_set_bg(BG_INK);
+		con_set_scale(2);
+		con_window(0, -1);
+		return;
+	}
 	art_ground(0, 0, FB_W, FB_H);
 	art_image(num, (FB_W - art_image_w(num)) / 2, STAGE_NUM_Y, ID_LIME);
 	art_stage_front(STAGE_PORTRAIT_W, 0, FB_H);
@@ -117,6 +125,16 @@ void fbui_status(const char *text, const char *detail, int permille, uint32_t fg
 {
 	/* callers pass ink (FBUI_OK_COLOR, TEXT) or alert red, colours for the paper: on the ink panel they are
 	 * paper and the lightened alert */
+	if (tema != TEMA_KLASIK) {
+		struct tema_isi t;
+		tema_kosong(&t);
+		TK(t.besar, "Siap");
+		TK(t.judul, text);
+		TK(t.ket, detail ? detail : "");
+		t.pm = permille;
+		tema_layar(&t);
+		return;
+	}
 	uint32_t c = fg == FBUI_ERR_COLOR ? STAGE_ALERT : ID_PAPER;
 	if (!cur_color_set || c != cur_fg || !same(cur_text, text)) {
 		panel_text(ART_MONO30, STATUS_Y, c, text);
@@ -137,7 +155,7 @@ void fbui_charge(const char *s)
 {
 	if (!s)
 		s = "";
-	if (same(cur_chg, s))
+	if (tema != TEMA_KLASIK || same(cur_chg, s))
 		return;
 	panel_text(ART_MONO22, CHG_Y, STAGE_MUTED, s);
 	copy(cur_chg, s);
@@ -146,6 +164,8 @@ void fbui_charge(const char *s)
 void fbui_diag(const char *l0, const char *l1, const char *l2)
 {
 	const char *l[3] = { l0, l1, l2 };
+	if (tema != TEMA_KLASIK)
+		return;
 	for (int i = 0; i < 3; i++) {
 		const char *s = l[i] ? l[i] : "";
 		if (same(cur_diag[i], s))

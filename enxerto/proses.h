@@ -147,6 +147,8 @@ void proses_ui(int portrait_w, int tampil)
 	int pm = proses_permille();
 
 	pr.baru = 0;
+	if (tema != TEMA_KLASIK)
+		return;
 	if (!tampil || !pr.ada) {
 		if (pr_kartu) {
 			art_ground(0, PR_Y, FB_W, PR_H);
@@ -189,6 +191,35 @@ void proses_ui(int portrait_w, int tampil)
 		pr_kanan(angka, PR_COLS, t);
 	}
 	pr_baris(2, ART_MONO30, PR_Y + 122, ID_LIME, angka);
+}
+
+int proses_isi(struct tema_isi *t)
+{
+	uint64_t n = pr.dasar + pr.n, ms = pr.t1 - pr.t0;
+	int i = 0;
+
+	if (!pr.ada)
+		return 0;
+	TK(t->ket, pr.nama);
+	TK(t->k[i], pr.arah == PR_KIRIM ? "Terbaca" : "Diterima");
+	TKP(t->v[i], n / 100000);
+	if (pr.tahu) {
+		TK(t->v[i], " dari ");
+		TKP(t->v[i], pr.total / 100000);
+	}
+	TK(t->v[i++], " MB");
+	if (n && pr.t1 > pr.t0) {
+		TK(t->k[i], "Kecepatan");
+		TKP(t->v[i], n * 1000 / ms / 100000);
+		TK(t->v[i++], " MB/s");
+		if (pr.jalan && pr.tahu && pr.total >= n) {	/* at the speed so far */
+			uint64_t s = ((pr.total - n) / 1000 * ms / (n / 1000 + 1) + 999) / 1000;
+			TK(t->k[i], "Sisa waktu");
+			TKU(t->v[i], s > 90 ? (s + 59) / 60 : s);
+			TK(t->v[i], s > 90 ? " menit" : " detik");
+		}
+	}
+	return pr.putus;
 }
 
 /* ---- names Bergamota can tell by itself ---- */

@@ -13,7 +13,7 @@ int bergamota_wanted(uintptr_t dtb);
  * step != 0: serve behind another screen. step(BG_POLL) runs whenever USB is idle and must return quickly; the fastboot
  * screen takes over (after step(BG_LEAVE)) once the host downloads, writes, boots or reboots. BG_QUIT ends it: returns 0.
  */
-enum { BG_POLL, BG_LEAVE, BG_STATUS };	/* step argument; BG_STATUS: bg_status changed, draw it */
+enum { BG_POLL, BG_LEAVE, BG_STATUS, BG_GAMBAR };	/* step argument; BG_STATUS: bg_status changed, draw it; BG_GAMBAR: draw everything (another look, or back from the menu) */
 /* What the laptop says it is doing (oem status, fastboot.h). kind FB_ST_*, permille < 0: no number. */
 struct bg_status {
 	int kind, permille;
@@ -24,6 +24,9 @@ extern struct bg_status bg_status;
 int proses_permille(void);
 void proses_ui(int portrait_w, int show);
 void proses_ui_ulang(void);
+struct tema_isi;
+void tema_muat(uintptr_t dtb);			/* the look that was chosen last, from storage: once, before the first screen */
+int proses_isi(struct tema_isi *isi);	/* the same as rows of tema.h; 1: the transfer broke off */
 /* What Volume Up shows on the charging screen, read from storage when it is pressed: never on the way to iOS, never written. */
 #define BG_LOG_ROWS	50
 #define BG_LOG_COLS	71
@@ -36,7 +39,7 @@ struct bg_info {
 };
 extern struct bg_info bg_info;
 int bergamota_info(void);			/* 0: not now (fastboot is not running behind the screen) */
-enum { BG_STAY, BG_QUIT, BG_FASTBOOT };	/* step result */
+enum { BG_STAY, BG_QUIT, BG_FASTBOOT, BG_MENU, BG_BALIK };	/* step result; BG_MENU: the menu in front of this screen; BG_BALIK: from there back to it */
 const char *bergamota_fastboot(uintptr_t dtb, int (*step)(int op));
 
 /*

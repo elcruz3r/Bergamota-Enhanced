@@ -1,6 +1,8 @@
 /* The identity's drawing primitives, see artdraw.h. */
 #include "artdraw.h"
 #include "art.h"
+#include "huruf7.h"
+#include "huruf8.h"
 #include "console.h"
 
 #ifndef ENXERTO_IOS
@@ -283,6 +285,111 @@ void art_text(enum art_font f, int x, int y, uint32_t color, const char *s)
 void art_text_centered(enum art_font f, int y, uint32_t color, const char *s)
 {
 	art_text(f, (FB_W - art_text_w(f, s)) / 2, y, color, s);
+}
+
+struct hrf { const unsigned char *d; const unsigned short *adv, *w; const unsigned int *off; int h, pad; };
+
+static struct hrf huruf_of(enum art_huruf f)
+{
+	struct hrf r;
+	if (f == HURUF_BESAR) {
+		r.d = huruf_besar; r.adv = huruf_besar_adv; r.w = huruf_besar_w; r.off = huruf_besar_off; r.h = HURUF_BESAR_H; r.pad = HURUF_BESAR_PAD;
+	} else if (f == HURUF_TEBAL) {
+		r.d = huruf_tebal; r.adv = huruf_tebal_adv; r.w = huruf_tebal_w; r.off = huruf_tebal_off; r.h = HURUF_TEBAL_H; r.pad = HURUF_TEBAL_PAD;
+	} else if (f == HURUF_ANGKA) {
+		r.d = huruf_angka; r.adv = huruf_angka_adv; r.w = huruf_angka_w; r.off = huruf_angka_off; r.h = HURUF_ANGKA_H; r.pad = HURUF_ANGKA_PAD;
+	} else if (f == HURUF_KATA) {
+		r.d = huruf_kata; r.adv = huruf_kata_adv; r.w = huruf_kata_w; r.off = huruf_kata_off; r.h = HURUF_KATA_H; r.pad = HURUF_KATA_PAD;
+	} else if (f == HURUF_SEDANG) {
+		r.d = huruf_sedang; r.adv = huruf_sedang_adv; r.w = huruf_sedang_w; r.off = huruf_sedang_off; r.h = HURUF_SEDANG_H; r.pad = HURUF_SEDANG_PAD;
+	} else {
+		r.d = huruf_kecil; r.adv = huruf_kecil_adv; r.w = huruf_kecil_w; r.off = huruf_kecil_off; r.h = HURUF_KECIL_H; r.pad = HURUF_KECIL_PAD;
+	}
+	return r;
+}
+
+static int huruf_ada(enum art_huruf f, char c)
+{
+	return (unsigned char)c >= 32 && (unsigned char)c < (f == HURUF_BESAR || f == HURUF_KECIL ? 127 : 128);	/* 127: the degree sign */
+}
+
+int art_huruf_alas(enum art_huruf f)
+{
+	return f == HURUF_ANGKA ? HURUF_ANGKA_ALAS : f == HURUF_KATA ? HURUF_KATA_ALAS : HURUF_SEDANG_ALAS;
+}
+
+int art_kalimat_w(enum art_huruf f, const char *s)
+{
+	struct hrf r = huruf_of(f);
+	int w = 0;
+	for (; *s; s++)
+		w += huruf_ada(f, *s) ? r.adv[*s - 32] : 0;
+	return w / 16;
+}
+
+void art_kalimat(enum art_huruf f, int x, int y, uint32_t bg, uint32_t color, const char *s)
+{
+	art_kalimat_rows(f, x, y, bg, color, s, 0, FB_H);
+}
+
+void art_kalimat_rows(enum art_huruf f, int x, int y, uint32_t bg, uint32_t color, const char *s, int row0, int row1)
+{
+	struct hrf r = huruf_of(f);
+	int pen = x * 16;
+	if (row0 < 0)
+		row0 = 0;
+	if (row1 > FB_H)
+		row1 = FB_H;
+	if (y >= row1 || y + r.h <= row0)
+		return;
+	for (; *s; s++) {
+		if (!huruf_ada(f, *s))
+			continue;
+		int c = *s - 32, x0 = (pen + 8) / 16 - r.pad;
+		const unsigned char *p = r.d + r.off[c];
+		for (int yy = 0; yy < r.h; yy++)
+			for (int xx = 0; xx < r.w[c];) {
+				unsigned b = *p++, a = b & 15;
+				for (unsigned n = (b >> 4) + 1; n--; xx++)
+					if (a && x0 + xx >= 0 && x0 + xx < FB_W && y + yy >= row0 && y + yy < row1)
+						*px(x0 + xx, y + yy) = mix(bg, color, a);
+			}
+		pen += r.adv[c];
+	}
+}
+
+uint32_t art_campur(uint32_t bg, uint32_t fg, unsigned a15)
+{
+	return mix(bg, fg, a15);
+}
+
+/* Run-length alpha on one known ground; polos: the pixels without alpha are written as well. */
+static void blit_dasar(const unsigned char *p, int w, int h, int x0, int y0, uint32_t bg, uint32_t color, int row0, int row1, int polos)
+{
+	for (int y = y0; y < y0 + h; y++)
+		for (int x = 0; x < w;) {
+			unsigned b = *p++, a = b & 15;
+			int n = (int)(b >> 4) + 1;
+			if ((a || polos) && y >= row0 && y < row1 && y >= 0 && y < FB_H) {
+				uint32_t c = a ? mix(bg, color, a) : bg;
+				for (int k = 0; k < n; k++)
+					if (x0 + x + k >= 0 && x0 + x + k < FB_W)
+						*px(x0 + x + k, y) = c;
+			}
+			x += n;
+		}
+}
+
+void art_image_dasar(enum art_image im, int x, int y, uint32_t bg, uint32_t color, int row0, int row1)
+{
+	struct img i = image_of(im);
+	blit_dasar(i.rle, i.w, i.h, x, y, bg, color, row0, row1, 0);
+}
+
+void art_buah(int x, int y, int putar, uint32_t bg, uint32_t kulit, uint32_t isi)
+{
+	blit_dasar(buah + buah_off[0], BUAH_S, BUAH_S, x, y, bg, kulit, 0, FB_H, 1);
+	blit_dasar(buah + buah_off[1 + putar], BUAH_S, BUAH_S, x, y, bg, isi, 0, FB_H, 0);
 }
 
 void art_rrect(int x, int y, int w, int h, int r, uint32_t color)

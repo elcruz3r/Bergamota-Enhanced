@@ -16,7 +16,8 @@
 #define TR_RIM		2			/* frames the rim stays */
 #define TR_FRAMES	(TR_WAVE + TR_GROW + TR_RIM)
 #define TR_FRAME_MS	12
-#define TR_LIME		0xffd7e98aU		/* = ID_LIME */
+#include "artdraw.h"
+#define TR_LIME		ID_LIME
 #define TR_BYTES	0x00a00000UL		/* one screen, rounded up */
 #define TR_ROOM		(TR_BYTES + 0x4000)	/* what the caller provides: the new picture, then trans_show's own memory */
 

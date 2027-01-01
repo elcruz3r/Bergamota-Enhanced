@@ -8,7 +8,10 @@
 
 #define NF_GROUND	0xff0b0b0bU
 #define NF_DIM		0xff2a2e1bU	/* g - b = 19: the blend weight of an anti-aliased pixel is (g - b) / 19 */
+#ifndef NF_LIME
 #define NF_LIME		0xffd7e98aU
+#endif
+#define NF_CAMPUR(s, a)	((uint32_t)(0x0b + ((int)(NF_LIME >> (s) & 255) - 0x0b) * (a) / 19) << (s))
 #define NF_BAND		160
 #define NF_CELL		20
 #define NF_BOOT		100	/* permille Enxerto fills; the kernel does the rest */
@@ -49,8 +52,7 @@ static inline void nf_fill(volatile uint32_t *fb, int stride_px, int x0, int x1,
 			int g = p >> 8 & 255, b = p & 255, a = g - b;
 			if (a <= 0 || a > 19 || g > 0x2e || !nf_on(x, y, top, bot, now) || (was && nf_on(x, y, top, bot, was)))
 				continue;
-			row[x] = 0xff000000U | (uint32_t)(0x0b + (0xd7 - 0x0b) * a / 19) << 16 |
-				 (uint32_t)(0x0b + (0xe9 - 0x0b) * a / 19) << 8 | (uint32_t)(0x0b + (0x8a - 0x0b) * a / 19);
+			row[x] = 0xff000000U | NF_CAMPUR(16, a) | NF_CAMPUR(8, a) | NF_CAMPUR(0, a);
 		}
 	}
 }

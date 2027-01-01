@@ -13,6 +13,7 @@
 #include "fastboot.h"
 #include "menu.h"
 #include "pmic.h"
+#include "tema.h"
 #include "usb_power.h"
 
 #define POLL_MS		40
@@ -20,7 +21,7 @@
 #define PAGE_IDLE_MS	60000		/* the info and log pages are there to be read */
 #define KEY_VOLUP	4u		/* next to PMIC_KEY_POWER and PMIC_KEY_VOLDN */
 
-enum { M_IOS, M_INFO, M_FASTBOOT, M_OFF, M_ITEMS };
+enum { M_IOS, M_INFO, M_FASTBOOT, M_TEMA, M_WARNA, M_OFF, M_ITEMS };
 
 /* the cards of the info page (charge.c) */
 #define CARD_X		104
@@ -35,6 +36,7 @@ enum { M_IOS, M_INFO, M_FASTBOOT, M_OFF, M_ITEMS };
 #define HINT2_Y		(FB_H - 50)
 
 static uintptr_t g_dtb;
+static int cas;				/* in front of the charging screen: the last card and 30 s without a key lead back there */
 static int sel, page;			/* the chosen card; 0 = menu, 1 = info, 2 = log */
 static char note[48];			/* why the last choice did not work (an array: no ABS64 pointer) */
 static struct charge_view view;
@@ -52,14 +54,24 @@ static uint64_t ms_now(void)
 /* ---- drawing ---- */
 
 /* The mark and the title: all that changes when the choice moves, small enough to draw in place with the MMU off. */
+static const char *judul(int i)
+{
+	return i == M_IOS ? "Nyalakan iOS" : i == M_INFO ? "Info" : i == M_FASTBOOT ? "Fastboot" : i == M_TEMA ? "Tema" : i == M_WARNA ? "Warna" : cas ? "Kembali" : "Matikan HP";
+}
+
 static void draw_title(int i)
 {
 	int y = CARD_Y(i);
 
+	if (tema != TEMA_KLASIK) {
+		tema_menu_baris(i, i == sel, judul(i), i == M_TEMA ? tema_nama(tema) : i == M_WARNA ? warna_nama(warna) : "");
+		return;
+	}
+
 	con_rect(MARK_X, y + 32, MARK_W, CARD_H - 64, i == sel ? ID_LIME : CARD_BG);
 	con_rect(CARD_X + 64, y + 40, 320, art_text_h(ART_MONO30), CARD_BG);
 	art_text(ART_MONO30, CARD_X + 64, y + 40, i == sel ? ID_LIME : ID_PAPER,
-		 i == M_IOS ? "Nyalakan iOS" : i == M_INFO ? "Info" : i == M_FASTBOOT ? "Fastboot" : "Matikan HP");
+		 judul(i));
 }
 
 /* The keys in lime, what they do in paper. */
@@ -75,11 +87,21 @@ static void hint(const char *k1, const char *w1, const char *k2, const char *w2)
 
 static void draw(void)
 {
+	if (page == 1 && tema != TEMA_KLASIK) {
+		charge_tema_info(&view, bg_info.show ? "Power: log iOS" : "Power: kembali", "");
+		return;
+	}
+	if (!page && tema != TEMA_KLASIK) {
+		tema_menu(M_ITEMS, note, "Volume: pindah, Power: pilih", cas ? "30 detik tanpa tombol: kembali" : "30 detik tanpa tombol: masuk iOS");
+		for (int i = 0; i < M_ITEMS; i++)
+			draw_title(i);
+		return;
+	}
 	if (page) {
 		charge_ui_page(&view, page);
 		con_rect(0, HINT_Y, FB_W, FB_H - HINT_Y, ID_INK);	/* that page's keys are the charging screen's */
 		hint("Daya", page == 1 && bg_info.show ? " log" : " kembali", "", "");
-		art_text_centered(ART_MONO22, HINT2_Y, STAGE_MUTED, "Tanpa tombol 60 detik: iOS dinyalakan");
+		art_text_centered(ART_MONO22, HINT2_Y, STAGE_MUTED, cas ? "Tanpa tombol 60 detik: kembali ke layar cas" : "Tanpa tombol 60 detik: iOS dinyalakan");
 		return;
 	}
 	art_ground(0, 0, FB_W, FB_H);
@@ -92,11 +114,14 @@ static void draw(void)
 		draw_title(i);
 		art_text(ART_MONO22, CARD_X + 64, CARD_Y(i) + 100, STAGE_MUTED,
 			 i == M_IOS ? "lanjut seperti nyala biasa" : i == M_INFO ? "versi terpasang, iOS terakhir, baterai" :
-			 i == M_FASTBOOT ? "terima perintah dari laptop" : "dengan kabel: bisa kembali ke layar cas");
+			 i == M_FASTBOOT ? "terima perintah dari laptop" :
+			 i == M_TEMA ? (tema == TEMA_NEWTON ? "Newton" : tema == TEMA_BERSIH ? "Bersih" : "Klasik, tekan Daya untuk ganti") :
+			 i == M_WARNA ? warna_nama(warna) :
+			 cas ? "ke layar cas" : "dengan kabel: bisa kembali ke layar cas");
 	}
-	art_text_centered(ART_MONO22, NOTE_Y, STAGE_ALERT, note);
+	art_text_centered(ART_MONO22, NOTE_Y, sel == M_TEMA || sel == M_WARNA ? ID_PAPER : STAGE_ALERT, note);
 	hint("Vol - / +", " pindah      ", "Daya", " pilih");
-	art_text_centered(ART_MONO22, HINT2_Y, STAGE_MUTED, "Tanpa tombol 30 detik: iOS dinyalakan");
+	art_text_centered(ART_MONO22, HINT2_Y, STAGE_MUTED, cas ? "Tanpa tombol 30 detik: kembali ke layar cas" : "Tanpa tombol 30 detik: iOS dinyalakan");
 }
 
 static void show(int p, const char *why)
@@ -157,6 +182,16 @@ static int act(unsigned k)
 		return BG_QUIT;
 	if (sel == M_FASTBOOT)
 		return BG_FASTBOOT;
+	if (sel == M_TEMA) {
+		tema_pilih((tema + 1) % TEMA_N);
+		return BG_STAY;
+	}
+	if (sel == M_WARNA) {
+		warna_pilih((warna + 1) % WARNA_N);
+		return BG_STAY;
+	}
+	if (sel == M_OFF && cas)
+		return BG_BALIK;
 	if (sel == M_OFF) {
 		bergamota_power_off();		/* returns only if refused */
 		show(0, "HP menolak dimatikan");
@@ -173,10 +208,12 @@ static int act(unsigned k)
 }
 
 /* One pass, at most every POLL_MS and without waiting, as charge_step(). */
-static int menu_step(int op)
+int menu_step(int op)
 {
 	uint64_t t = ms_now();
 
+	if (op == BG_GAMBAR)
+		show(page, page ? "" : tema_catatan());
 	if (op != BG_POLL || t - last_poll < POLL_MS)
 		return BG_STAY;
 	last_poll = t;
@@ -194,16 +231,24 @@ static int menu_step(int op)
 	}
 	if (bg_status.kind == FB_ST_RUN)
 		last_input = t;			/* the laptop is working on the phone */
-	return t - last_input >= (page ? PAGE_IDLE_MS : IDLE_MS) ? BG_QUIT : BG_STAY;
+	return t - last_input >= (page ? PAGE_IDLE_MS : IDLE_MS) ? (cas ? BG_BALIK : BG_QUIT) : BG_STAY;
+}
+
+void menu_awal(uintptr_t dtb, int dari_cas)
+{
+	g_dtb = dtb;
+	cas = dari_cas;
+	sel = 0;
+	raw = seen = ~0u;
+	con_window(0, -1);	/* the log is recorded, not drawn over the menu; the boot screen wants it so too */
+	show(0, "");
 }
 
 void menu_run(uintptr_t dtb)
 {
 	int r;
 
-	g_dtb = dtb;
-	con_window(0, -1);	/* the log is recorded, not drawn over the menu; the boot screen wants it so too */
-	show(0, "");
+	menu_awal(dtb, 0);
 	if (!bergamota_fastboot(dtb, menu_step))
 		return;
 	show(0, "Fastboot tidak bisa dimulai");

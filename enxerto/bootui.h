@@ -16,6 +16,10 @@ void bootui_mib(const char *label, uint64_t done, uint64_t total, unsigned from,
 /* Error: red status line, bar stays; the log stays readable. */
 void bootui_fail(const char *msg);
 int bootui_active(void);
+const char *bootui_sub(void);	/* "iOS 18 di Poco F1, v75" */
+/* Before bootui_init with the payload's device tree (the extra boot-args are in there): may the whole screen fill, and in another colour? Again with the copy the kernel gets, to tell it so. */
+void bootui_isi(volatile char *args, int len);
+const char *bootui_versi(void);	/* "Bergamota v75" */
 /* The identity's background: ground, giant numerals, the portrait (width portrait_w at portrait_x, standing on the
  * bottom edge) and the wordmark. numerals_lift: how far the numerals start above the portrait's top. */
 #include "artdraw.h"

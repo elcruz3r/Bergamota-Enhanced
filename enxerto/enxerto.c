@@ -391,6 +391,8 @@ void enxerto_main(uint64_t dtb)
 	 * Shows the charging screen until Power is held ~2 s, then the normal flow below continues.
 	 * Without the flag this is one cmdline scan and nothing else.
 	 */
+	stage = "tema";
+	tema_muat(dtb);
 	int charge = charge_wanted(dtb);
 	if (charge) {
 		stage = "charge";

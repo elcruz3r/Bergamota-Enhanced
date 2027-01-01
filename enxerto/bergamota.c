@@ -30,6 +30,8 @@
 #include "mmu.h"
 #include "pmic.h"
 #include "storage.h"
+#include "menu.h"
+#include "tema.h"
 #include "ufs.h"
 #include "usb_dwc3.h"
 
@@ -205,10 +207,20 @@ static void status_set(int kind, int lo, int hi, const char *text)
 }
 
 static void proses_lupa(void);
+static int (*bg_asal)(int);
+static void menu_balik(void);
+static int (*bg_cas)(int);		/* the charging screen, behind the fastboot screen */
+static int ui_diam;			/* storage is at work for the choice of the look: nothing is drawn */
+static const char *simpan_galat;
+static int tema_simpanan, warna_simpanan;
+static uint32_t simpan_ms;
+static void simpan(int t);
 
 static void p_status(void *ctx, int kind, int lo, int hi, const char *text)
 {
 	(void)ctx;
+	if (bg_asal && kind == FB_ST_RUN)
+		menu_balik();		/* the laptop's job is not hidden behind the menu */
 	if (bg_status.kind != FB_ST_RUN || kind == FB_ST_NONE)
 		proses_lupa();		/* the card belongs to the job before */
 	status_set(kind, lo, hi, text);
@@ -233,9 +245,15 @@ static void status_move(void)
 	st_t_ms = ms_now();
 }
 
+static void ui_update(void);
+
 static void draw_fastboot(void)
 {
 	fbui_init(entry_why);
+	if (tema != TEMA_KLASIK) {
+		ui_update();
+		return;
+	}
 	proses_ui_ulang();
 	proses_ui(STAGE_PORTRAIT_W, 1);
 }
@@ -244,7 +262,7 @@ static void draw_starting(void)
 {
 	fbui_init(entry_why);
 	proses_ui_ulang();
-	fbui_status("STARTING", "", FBUI_NOBAR, LABEL);
+	fbui_status(tema == TEMA_KLASIK ? "STARTING" : "Memulai fastboot", "", FBUI_NOBAR, LABEL);
 }
 
 /* The fastboot screen takes over from the screen we were serving behind. */
@@ -254,6 +272,8 @@ static void bg_leave(void)
 
 	if (!step)
 		return;
+	bg_cas = bg_asal ? bg_asal : step == menu_step ? 0 : step;
+	bg_asal = 0;
 	bg_step = 0;
 	step(BG_LEAVE);
 	bergamota_compose(g_dtb, draw_fastboot);
@@ -392,6 +412,80 @@ static void upper(struct sb *b, const char *s)
 	b->d[b->n] = 0;
 }
 
+/* The fastboot screen in the looks of tema.h, from the same state as below. */
+static void ui_tema(enum usb_state st, uint64_t now)
+{
+	struct tema_isi t;
+	struct fb *fb = g_fb;
+
+	tema_kosong(&t);
+	if (fb && fb->op_kind != FB_OP_NONE && !(fb->op_kind == FB_OP_HASH && bg_status.kind == FB_ST_RUN)) {
+		uint64_t done = fb->op_done + fb->op_sub, total = fb->op_total, ms = now - op_t0_ms;
+		int tulis = fb->op_kind == FB_OP_FLASH;
+
+		t.pm = total ? (int)(done >= total ? 1000 : done * 1000 / total) : 0;
+		TKU(t.besar, (unsigned)t.pm / 10);
+		TK(t.besar, t.pm >= 1000 ? "" : "%");
+		TK(t.judul, tulis ? "Memasang " : fb->op_kind == FB_OP_ERASE ? "Menghapus " : "Membaca ");
+		TK(t.judul, tulis && fb->label[0] ? fb->label : fb->op_name);
+		TK(t.ket, fb->op_kind == FB_OP_HASH ? "Hanya membaca, data tidak diubah" : "Jangan tekan Power");
+		TK(t.k[0], "Bagian HP");
+		TK(t.v[0], fb->op_name);
+		TK(t.k[1], tulis ? "Tertulis" : fb->op_kind == FB_OP_ERASE ? "Terhapus" : "Terbaca");
+		TKP(t.v[1], done / 100000);
+		TK(t.v[1], " dari ");
+		TKP(t.v[1], total / 100000);
+		TK(t.v[1], " MB");
+		if (ms && done) {
+			TK(t.k[2], "Kecepatan");
+			TKP(t.v[2], done / ms * 1000 / 100000);
+			TK(t.v[2], " MB/s");
+		}
+		TK(t.bawah, "Jangan cabut kabel");
+	} else if (bg_status.kind) {
+		tema_kerja(&t);
+	} else if (pr.jalan || (fb && fb->dl_want > DAFTAR_BESAR)) {
+		int pm = proses_permille();
+
+		(void)proses_isi(&t);
+		t.pm = pm;
+		TKU(t.besar, pm < 0 ? 0 : (unsigned)pm / 10);
+		TK(t.besar, pm >= 1000 ? "" : "%");
+		TK(t.judul, pr.arah == PR_KIRIM ? "Mengirim ke laptop" : "Menerima file");
+		TK(t.bawah, "Jangan cabut kabel");
+	} else {
+		int sudah = last_summary[0] == 'w';		/* p_flash_end: written, and read back if asked */
+
+		TK(t.besar, sudah ? "Beres" : "Siap");
+		if (st == USB_ST_CONFIGURED) {
+			if (fb && fb->dl_len) {
+				TK(t.judul, "File sudah diterima");
+				TK(t.ket, "Ada di memori HP, belum dipasang");
+				TK(t.k[2], "Ukuran");
+				TKP(t.v[2], fb->dl_len / 100000);
+				TK(t.v[2], " MB");
+				t.pm = 1000;
+			} else {
+				TK(t.judul, sudah ? "Sudah ditulis" : "Mode fastboot");
+				TK(t.ket, last_summary[0] ? last_summary : "Menunggu perintah dari laptop");
+				t.pm = sudah ? 1000 : 0;
+			}
+			TK(t.k[1], "Perintah terakhir");
+			TK(t.v[1], fb && fb->n_cmds ? "" : "Belum ada");
+			for (unsigned i = 0; fb && i < 20 && fb->last_cmd[i]; i++)
+				t.v[1][i] = fb->last_cmd[i], t.v[1][i + 1] = 0;
+		} else {
+			TK(t.judul, st == USB_ST_RESET || st == USB_ST_ADDRESSED ? "Menyambung" : "Sambungkan ke laptop");
+			TK(t.ket, st == USB_ST_RESET || st == USB_ST_ADDRESSED ? "Laptop ditemukan" : "Colokkan kabel USB");
+		}
+		TK(t.k[0], "Laptop");
+		TK(t.v[0], st == USB_ST_CONFIGURED ? "Tersambung" : "Menunggu");
+		TK(t.bawah, "Tahan Power 10 detik untuk restart");
+	}
+	pr.baru = 0;
+	tema_layar(&t);
+}
+
 /* Derive the status from USB + protocol state; fbui only redraws what changed. */
 static void ui_update(void)
 {
@@ -407,6 +501,10 @@ static void ui_update(void)
 	if (fb && fb->op_kind != op_prev_kind) {
 		op_prev_kind = fb->op_kind;
 		op_t0_ms = now;
+	}
+	if (tema != TEMA_KLASIK) {
+		ui_tema(st, now);
+		return;
 	}
 	if (fb && fb->op_kind != FB_OP_NONE && !(fb->op_kind == FB_OP_HASH && bg_status.kind == FB_ST_RUN)) {
 		/* partition, MiB done, speed (Bergamota style: lime status, pale detail) */
@@ -481,9 +579,123 @@ static void ui_update(void)
 	ui_diag(st, st != USB_ST_CONFIGURED && now - ui_start_ms > 20000);
 }
 
+/* The menu in front of the charging screen; BG_BALIK leads back. */
+static void menu_di_depan(void)
+{
+	bg_step(BG_LEAVE);		/* a dark screen lights up */
+	bg_asal = bg_step;
+	bg_step = menu_step;
+	menu_awal(g_dtb, 1);
+}
+
+static void menu_balik(void)
+{
+	bg_step = bg_asal;
+	bg_asal = 0;
+	bg_step(BG_GAMBAR);
+}
+
+/* The keys and the laptop choose here. */
+static void dipilih(void)
+{
+	simpan(tema);
+	if (bg_step)
+		bg_step(BG_GAMBAR);
+	else
+		bergamota_compose(g_dtb, draw_fastboot);
+}
+
+void tema_pilih(int t)
+{
+	tema = t;
+	dipilih();
+}
+
+void warna_pilih(int w)
+{
+	warna_pakai(w);
+	dipilih();
+}
+
+/* oem layar[:cas|fastboot|menu], oem tema[:<name>], oem warna[:<name>]; a space does as well as the colon. 0: not one of these */
+static const char *oem_tema(struct fb *fb, const char *a)
+{
+	char l[96];
+	struct sb b = { l, 0, sizeof l };
+	int layar = starts(a, "layar"), w = starts(a, "warna"), n = layar || w ? 5 : 4;
+
+	l[0] = 0;
+	if ((!layar && !w && !starts(a, "tema")) || (a[n] && a[n] != ':' && a[n] != ' '))
+		return 0;
+	if (a[n] && bg_status.kind == FB_ST_RUN)
+		return "HP sedang bekerja";
+	if (layar) {
+		const char *ke = a[n] ? a + n + 1 : "";
+		int cas = starts(ke, "cas") && !ke[3], menu = starts(ke, "menu") && !ke[4];
+
+		if (a[n] && !cas && !menu && !(starts(ke, "fastboot") && !ke[8]))
+			return "usage: oem layar:<cas|fastboot|menu>";
+		if (cas || menu) {
+			if (!bg_step && !bg_cas)
+				return "layar: HP tidak dinyalakan lewat layar cas";
+			if (cas && bg_step == menu_step && !bg_asal)
+				return "layar: menu ini dari logo, bukan dari layar cas";
+			if (!bg_step)
+				bg_step = bg_cas;
+			else if (cas && bg_asal)
+				bg_step = bg_asal;
+			if (cas)
+				bg_asal = 0;
+			if (menu && bg_step != menu_step)
+				menu_di_depan();
+			else if (cas) {
+				bg_step(BG_LEAVE);
+				bg_step(BG_GAMBAR);
+			}
+		} else if (a[n]) {
+			bg_leave();
+		}
+		sb_str(&b, "layar: ");
+		sb_str(&b, !bg_step ? "fastboot" : bg_step == menu_step ? "menu" : "cas");
+		fb_info(fb, l);
+		if (bg_step == menu_step)
+			fb_info(fb, bg_asal ? "30 detik tanpa tombol: ke layar cas" : "30 detik tanpa tombol: masuk iOS");
+		return "";
+	}
+	if (a[n] && w) {
+		int t = warna_cari(a + n + 1);
+		if (t < 0)
+			return "usage: oem warna:<bergamot|jeruk|langit>";
+		warna_pilih(t);
+	} else if (a[n]) {
+		int t = tema_cari(a + n + 1);
+		if (t < 0)
+			return "usage: oem tema:<newton|bersih|klasik>";
+		tema_pilih(t);
+	}
+	sb_str(&b, w ? "warna: " : "tema: ");
+	sb_str(&b, w ? warna_nama(warna) : tema_nama(tema));
+	fb_info(fb, l);
+	fb_info(fb, w ? "pilihan: bergamot jeruk langit" : "pilihan: newton bersih klasik");
+	b.n = 0;
+	sb_str(&b, "tersimpan: ");
+	sb_str(&b, !tema_simpanan ? "tidak" : w ? warna_nama(warna_simpanan) : tema_nama(tema_simpanan - 1));
+	sb_str(&b, simpan_galat ? ", " : "");
+	sb_str(&b, simpan_galat ? simpan_galat : "");
+	fb_info(fb, l);
+	b.n = 0;
+	sb_str(&b, "saat nyala dibaca dalam ");
+	sb_u(&b, simpan_ms);
+	sb_str(&b, " ms");
+	fb_info(fb, l);
+	return "";
+}
+
 /* Cheap enough to call from every wait loop: updates at most every 250 ms. */
 static void ui_tick_isi(void)
 {
+	if (ui_diam)
+		return;
 	status_move();
 	if (bg_step) {
 		/* reading (hash, oem read) leaves the charging screen alone, dark or lit */
@@ -624,6 +836,10 @@ static void p_idle(void *ctx, struct fb *fb)
 			bg_quit = 1;
 		else if (r == BG_FASTBOOT)
 			bg_leave();
+		else if (r == BG_MENU)
+			menu_di_depan();
+		else if (r == BG_BALIK)
+			menu_balik();
 		return;
 	}
 	ui_tick();
@@ -659,6 +875,7 @@ static void __attribute__((noreturn)) boot_failed(const char *why)
 		bootui_fail(why);
 		delay_ms(8000);
 	}
+	tema = TEMA_KLASIK;		/* the page with the log exists in that look only */
 	bergamota_compose(g_dtb, draw_fastboot);
 	fbui_error(why, "back to ABL fastboot in 20 s");
 	delay_ms(20000);
@@ -674,7 +891,10 @@ static void p_boot(void *ctx, const uint8_t *img, uint64_t len)
 	bg_leave();
 	if (why)
 		boot_failed(why);
-	fbui_status("BOOTING PAYLOAD", "stopping USB, handing over", 1000, TEXT);
+	if (tema == TEMA_KLASIK)
+		fbui_status("BOOTING PAYLOAD", "stopping USB, handing over", 1000, TEXT);
+	else
+		fbui_status("Menyalakan image dari laptop", "USB dimatikan", 1000, TEXT);
 	con_str("BOOT", "downloaded image, stopping USB");
 	usb_dwc3_stop();
 	why = loader_boot_payload(lo, hi, 1);
@@ -685,7 +905,10 @@ static void p_reboot(void *ctx, int mode)
 {
 	(void)ctx;
 	bg_leave();
-	fbui_status("REBOOTING", mode ? "to the bootloader" : "", FBUI_NOBAR, LABEL);
+	if (tema == TEMA_KLASIK)
+		fbui_status("REBOOTING", mode ? "to the bootloader" : "", FBUI_NOBAR, LABEL);
+	else
+		fbui_status("Memulai ulang", mode ? "Ke FASTBOOT Poco" : "", FBUI_NOBAR, LABEL);
 	con_str("RESET", mode ? "reboot-bootloader" : "reboot");
 	delay_ms(300);		/* the OKAY has completed on the wire; give the host a moment */
 	hw_reset(mode ? RESTART_BOOTLOADER : RESTART_REBOOT);
@@ -1189,6 +1412,8 @@ static void pl_draw(void *ctx, char *out, unsigned cap)
 	sb_str(&b, " w"); sb_u(&b, draw_wr);
 	sb_str(&b, " r"); sb_u(&b, draw_rd);
 }
+
+#include "simpan.h"
 
 /* USB may be running: its rings and buffers in the image are neither read nor written in here, so no line of them gets dirty. */
 void bergamota_compose(uintptr_t dtb, void (*draw)(void))

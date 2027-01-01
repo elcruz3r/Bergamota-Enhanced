@@ -8,6 +8,8 @@
 #include "console.h"
 #include "fastboot.h"
 #include "fbui.h"
+#include "bootui.h"
+#include "tema.h"
 
 #define PORTRAIT_W	1000			/* smaller than fastboot's: the percentage stays clear of the hair */
 #define NUM_Y		(FB_H - 1710)		/* the giant percentage; its foot just touching the hair */
@@ -174,11 +176,124 @@ static void hints(void)
 	}
 }
 
+/* ---- the looks of tema.h ---- */
+
+static struct charge_view tema_v;		/* the last one, for a notice */
+
+static void tema_suhu(char *d, unsigned max, int dc)
+{
+	tema_tambah(d, max, dc < 0 ? "-" : "");
+	tema_persepuluh(d, max, (unsigned)(dc < 0 ? -dc : dc));
+	tema_tambah(d, max, " \x7f" "C");
+}
+
+static void tema_volt(char *d, unsigned max, unsigned mv)
+{
+	tema_angka(d, max, mv / 1000);
+	tema_tambah(d, max, ",");
+	tema_angka(d, max, mv % 1000 / 100);
+	tema_angka(d, max, mv / 10 % 10);
+	tema_tambah(d, max, " V");
+}
+
+static void charge_tema(void)
+{
+	const struct charge_view *v = &tema_v;
+	struct tema_isi t;
+	int ada = v->state != CHARGE_UNAVAILABLE, ngecas = v->state == CHARGE_CHARGING, i = 0;
+	unsigned soc = v->soc > 100 ? 100 : v->soc;
+
+	tema_kosong(&t);
+	if (bg_status.kind) {
+		tema_kerja(&t);
+	} else if (ada) {
+		t.pm = (int)soc * 10;
+		t.gagal = soc <= 15 && !ngecas;
+		TKU(t.besar, soc);
+		TK(t.besar, soc < 100 ? "%" : "");
+		TK(t.judul, ngecas ? "Mengecas" : v->state == CHARGE_FULL ? "Baterai penuh" : t.gagal ? "Baterai lemah" : "Tidak mengecas");
+		if (v->mv)
+			tema_volt(t.ket, sizeof t.ket, v->mv);
+		if (v->cpu_dc_valid) {
+			TK(t.ket, t.ket[0] ? ", CPU " : "CPU ");
+			tema_suhu(t.ket, sizeof t.ket, v->cpu_dc);
+		}
+	} else {
+		TK(t.besar, "--");
+		TK(t.judul, "Baterai tidak terbaca");
+	}
+	if (cur_notice[0] && !bg_status.kind) {
+		t.ket[0] = 0;
+		TK(t.ket, cur_notice);
+	}
+	if (!t.k[0][0]) {		/* a job's own rows go first */
+		if (ada && ngecas && v->ma_valid && v->mv) {
+			unsigned ma = (unsigned)(v->ma < 0 ? -v->ma : v->ma);
+			TK(t.k[i], "Daya ke baterai");
+			TKP(t.v[i], (v->mv * ma / 1000 + 50) / 100);
+			TK(t.v[i++], " W");
+		}
+		if (ada && v->dc_valid) {
+			TK(t.k[i], "Suhu baterai");
+			tema_suhu(t.v[i++], sizeof t.v[0], v->dc);
+		}
+		TK(t.k[i], "Laptop");
+		TK(t.v[i], v->link == CHARGE_LINK_UP ? "Tersambung" : v->link == CHARGE_LINK_WAITING ? "Menunggu" : "Mati");
+	}
+	if (!t.bawah[0]) {
+		TK(t.bawah, "Tahan Power untuk masuk iOS");
+		TK(t.bawah2, "Volume atas: menu, volume bawah: fastboot");
+	}
+	proses_ui(PORTRAIT_W, 0);	/* drawn: no news left */
+	tema_layar(&t);
+}
+
+/* The info page; b1, b2: what the keys do on it. */
+void charge_tema_info(const struct charge_view *v, const char *b1, const char *b2)
+{
+	struct tema_isi t;
+
+	tema_kosong(&t);
+	TK(t.besar, "Info");
+	TK(t.judul, bg_info.name);
+	TK(t.ket, "iOS terakhir: ");
+	TK(t.ket, bg_info.last);
+	TK(t.k[0], "Sidik jari");
+	TK(t.v[0], bg_info.hash[0] ? bg_info.hash : "--");
+	TK(t.k[1], "Baterai");
+	if (v->state == CHARGE_UNAVAILABLE) {
+		TK(t.v[1], "--");
+	} else {
+		TKU(t.v[1], v->soc);
+		TK(t.v[1], "%, ");
+		tema_volt(t.v[1], sizeof t.v[1], v->mv);
+		if (v->dc_valid) {
+			TK(t.v[1], ", ");
+			tema_suhu(t.v[1], sizeof t.v[1], v->dc);
+		}
+	}
+	TK(t.k[2], "Bootloader");
+	TK(t.v[2], bootui_versi());
+	TK(t.bawah, b1);
+	TK(t.bawah2, b2);
+	tema_ulang();
+	tema_layar(&t);
+}
+
 /* ---- public ---- */
 
 void charge_ui_init(void)
 {
 	proses_ui_ulang();
+	if (tema != TEMA_KLASIK) {
+		tema_ulang();
+		cur_valid = 0;
+		cur_notice[0] = 0;
+		con_set_bg(BG_INK);
+		con_set_scale(2);
+		con_window(0, -1);
+		return;
+	}
 	art_ground(0, 0, FB_W, FB_H);
 	art_stage_front(PORTRAIT_W, 0, FB_H);
 	hints();
@@ -254,6 +369,12 @@ void charge_ui_update(const struct charge_view *v)
 	int segs = avail ? (int)(soc * SEGS + 99) / 100 : 0;	/* any charge lights the first segment */
 	uint32_t scol = ID_PAPER;
 
+	if (tema != TEMA_KLASIK) {
+		for (unsigned i = 0; i < sizeof tema_v; i++)		/* no memcpy here */
+			((char *)&tema_v)[i] = ((const char *)v)[i];
+		charge_tema();
+		return;
+	}
 	digits[0] = status[0] = volt[0] = amp[0] = 0;
 	if (avail) {
 		sb_u(&bd, soc);
@@ -357,6 +478,10 @@ void charge_ui_page(const struct charge_view *v, int page)
 	struct sb b = { batt, 0, sizeof batt };
 
 	proses_ui_ulang();
+	if (page == 1 && tema != TEMA_KLASIK) {
+		charge_tema_info(v, bg_info.show ? "Volume atas: log iOS" : "Volume atas: kembali", "");
+		return;
+	}
 	if (page == 1) {
 		art_ground(0, 0, FB_W, FB_H);
 		art_dissolve(STAGE_PANEL_Y, STAGE_DISSOLVE_H, ID_INK, 0, FB_H);
@@ -386,7 +511,7 @@ void charge_ui_page(const struct charge_view *v, int page)
 			}
 		}
 		info_row(3, "BATERAI SAAT HALAMAN INI DIBUKA", batt, ID_PAPER);
-		info_row(4, "BOOTLOADER YANG SEDANG JALAN", "Bergamota BOOTUI-6", ID_PAPER);
+		info_row(4, "BOOTLOADER YANG SEDANG JALAN", bootui_versi(), ID_PAPER);
 	} else {
 		con_rect(0, 0, FB_W, FB_H, ID_INK);
 		art_pill(FB_W / 2, PAGE_Y, ID_LEAF, ID_PAPER, "LOG iOS TERAKHIR");
@@ -404,6 +529,11 @@ void charge_ui_notice(const char *s, uint32_t fg)
 	if (same(cur_notice, s) && fg == cur_notice_fg)
 		return;
 	cur_notice_fg = fg;
+	if (tema != TEMA_KLASIK) {
+		copy(cur_notice, s);
+		charge_tema();
+		return;
+	}
 	con_rect(0, NOTICE_Y, FB_W, art_text_h(ART_MONO22), ID_INK);
 	/* callers pass colours for the paper (ink, alert red): on the ink they are lime and the lightened alert */
 	if (*s)
@@ -426,6 +556,8 @@ void charge_ui_diag(const char *l0, const char *l1)
 {
 	const char *l[2] = { l0, l1 };
 
+	if (tema != TEMA_KLASIK)
+		return;
 	for (int i = 0; i < 2; i++) {
 		const char *s = l[i] ? l[i] : "";
 		if (same(cur_diag[i], s))

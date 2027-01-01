@@ -16,6 +16,8 @@ SECTIONS
 	. = ALIGN(4096);
 	_sec_stacks = .;
 	. += 8 * 0x1000;
+	.huruf : { *(.huruf*) }		/* behind .bss and the stacks: start.S reaches them with adr, 1 MiB at most */
+	. = ALIGN(4096);
 	_end = .;
 	/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

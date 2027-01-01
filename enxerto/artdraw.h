@@ -7,7 +7,8 @@
 #include <stdint.h>
 #include "numfill.h"
 
-#define ID_LIME		0xffd7e98aU	/* accent: progress, values */
+extern uint32_t id_lime, id_daun;
+#define ID_LIME		id_lime		/* accent: progress, values; the chosen colour (tema.c) */
 #define ID_GROUND	0xff0b0b0bU	/* = NF_GROUND, numfill.h */
 #define ID_DOT		0xff262626U	/* the ground's halftone dots; must stay neutral */
 #define ID_INK		0xff161616U
@@ -43,6 +44,16 @@ void art_text(enum art_font f, int x, int y, uint32_t color, const char *s);
 int art_text_w(enum art_font f, const char *s);
 int art_text_h(enum art_font f);
 void art_text_centered(enum art_font f, int y, uint32_t color, const char *s);
+/* Archivo sentences (huruf7.h). The ground behind them is one known colour, so the slow panel is never read back. */
+enum art_huruf { HURUF_BESAR, HURUF_KECIL, HURUF_TEBAL, HURUF_ANGKA, HURUF_KATA, HURUF_SEDANG };	/* the last three: only the letters huruf8.h has */
+void art_kalimat(enum art_huruf f, int x, int y, uint32_t bg, uint32_t color, const char *s);
+/* The same, only screen rows [row0, row1). */
+void art_kalimat_rows(enum art_huruf f, int x, int y, uint32_t bg, uint32_t color, const char *s, int row0, int row1);
+int art_huruf_alas(enum art_huruf f);			/* the baseline of the big ones, from their top */
+void art_image_dasar(enum art_image im, int x, int y, uint32_t bg, uint32_t color, int row0, int row1);	/* on a plain ground */
+void art_buah(int x, int y, int putar, uint32_t bg, uint32_t kulit, uint32_t isi);	/* the bergamot slice, 168 x 168; putar 0..7 */
+uint32_t art_campur(uint32_t bg, uint32_t fg, unsigned a15);
+int art_kalimat_w(enum art_huruf f, const char *s);
 void art_rrect(int x, int y, int w, int h, int r, uint32_t color);	/* rounded rectangle, anti-aliased corners */
 /*
  * The fastboot and charging screens' stage (tools/identity/IDENTITY.md): the wordmark and a state pill at the top,

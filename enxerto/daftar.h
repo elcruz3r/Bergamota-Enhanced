@@ -143,5 +143,6 @@ static const char *p_oem_6(void *ctx, struct fb *fb, const char *a)
 		waktu(fb);
 		return "";
 	}
-	return p_oem(ctx, fb, a);
+	const char *e = oem_tema(fb, a);
+	return e ? e : p_oem(ctx, fb, a);
 }

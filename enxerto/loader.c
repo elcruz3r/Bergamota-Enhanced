@@ -220,6 +220,7 @@ const char *loader_boot_payload(uintptr_t rd_start, uintptr_t rd_end, int verify
 	wb[2] = (struct mmu_range){ mi.img_lo, mi.img_hi };
 	/* The branded screen, only now: with the MMU off every pixel is a slow Device write and the painting shows. The
 	 * kernel's own memory is cached and still empty, so the picture is composed there first. */
+	bootui_isi((volatile char *)(rd_start + p->adt_off), (int)p->adt_size);
 	bootui_init(!mmu_rc && top_pa - p->phys_base >= TR_ROOM ? (volatile uint32_t *)p->phys_base : 0, ms_now);
 	bootui_progress(PM_MMU, "MMU ON");
 
@@ -258,6 +259,7 @@ const char *loader_boot_payload(uintptr_t rd_start, uintptr_t rd_end, int verify
 	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
 	copy64(adt_pa, rd_start + p->adt_off, p->adt_size);
+	bootui_isi((volatile char *)adt_pa, (int)p->adt_size);
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t top = ba_pa + PAGE_16K;
 	if (top != top_pa)
