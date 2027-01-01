@@ -34,6 +34,12 @@ The Poco F1 boots the **unmodified iOS 18.7.8 userland of the iPhone XR** (`iPho
 
 > [!WARNING]
 > This is an experimental bring-up, not a usable phone OS. It installs into `userdata` and **erases Android's user data**. Apple's security model is mostly switched off, so do not put anything personal on it.
+>
+> Before you try it on your own phone:
+> - **Tested on one phone only**, with the Tianma screen and the Novatek touch chip. Other Poco F1 screens (EBBG) are not proven to work.
+> - **Android's data cannot be brought back** once `userdata` is written, only from your own copy. Going back to Android means installing a ROM again.
+> - Back up `persist`, `modemst1`, `modemst2`, `fsg` and `boot` first and keep the copies private: they hold your IMEI and calibration. Nothing here writes the first four. Restoring such a copy was not tried.
+> - There is no installer yet. It takes a command line, about 30 GB of free space and some patience.
 
 ## The boot chain
 
