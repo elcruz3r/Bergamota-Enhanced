@@ -79,7 +79,7 @@ Power and Volume Down for the stock fastboot, and the change from the 18 to iOS,
 | 1192 | One lock for everybody on the power chip's bus; the key driver read it without one | in use; failed key reads went from 42 in 3 minutes to none in 28; a long charge was not tried |
 | 1193 | Charging control gives up after six refused writes in a row, not six since the start | in use, not proven (tried on a PC) |
 | 1194 | The rear LEDs as a torch, off by itself after 300 s, when hot, on a fault and at shutdown | in use, needs `bergamotatorch=3`; the stops for heat and for a fault were not seen on the phone |
-| 1195 | Wi-Fi power save while the screen is dark | in use; stays connected and answers; **the gain for the battery is not proven yet** |
+| 1195 | Wi-Fi power save while the screen is dark | in use; 0.17 W less with a dark screen, out of about 1.3 W (on USB power, three pairs in turns); a whole night on the battery was not measured |
 | 1196 | The boot fill in the chosen colour, or over the whole screen | in use; needs `bergamotafb_isi=0 bergamotafb_warna=0xd7e98a` |
 
 The patches come from the files the installed kernel was built from. Two parts of that kernel are not here: an unfinished GPS test, which is off, and a
