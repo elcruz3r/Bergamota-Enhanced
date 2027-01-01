@@ -19,13 +19,15 @@ not come up since, or was only imitated on a PC.
 |---|---|---|
 | Dark theme for boot, fastboot and charging | `enxerto/bootui.c`, `fbui.c`, `artdraw.c` | in use |
 | The 18 fills until iOS draws, then the picture fades into the lock screen | `enxerto/numfill.h`, kernel 1164 | in use |
+| Three looks for every screen of the bootloader (Newton, Bersih, Klasik) in three colours; in Bersih the whole screen fills | `enxerto/tema.c`, `huruf*.h`, kernel 1196 | in use; not every pair of look and colour was seen on the phone |
+| The choice is kept: 4 KiB in one of the last two blocks of `boot`, by turns, with a checksum | `enxerto/simpan.h`, built with `STORE=1` | in use; four writes on the phone changed only those two blocks |
 | Halftone transition between screens (about 0.7 s) | `enxerto/trans.h`, host test `trans_test.c` | in use |
 | Charging screen: battery, CPU and fastboot cards | `enxerto/charge*.c` | in use; the battery sensor may read about 5 C low |
 | Charging screen is reachable from a PC (fastboot, Windows driver by itself) | `enxerto/msos.h`, `usb_dwc3.c` | in use |
 | Menu with Volume Down without a cable, power off after 2 minutes without a cable | `enxerto/charge_mode.c` | in use, not tested by hand |
 | The charging screen really goes dark: the backlight driver is switched off too | `enxerto/pmic.c`, `charge_mode.c` | in use |
-| Info page (Volume Up on the charging screen): installed version, how iOS ended last time, battery; the end of the kernel log after a panic or a hang | `enxerto/charge.c`, `bergamota.c` | in use; the keys were not tried by hand |
-| Boot menu (hold Volume Up at the POCO logo): start iOS, info, fastboot, power off. It never writes, and starts iOS after 30 s without a key | `enxerto/menu.c` | installed, **not tried on the phone** |
+| Info page (in the menu; in Klasik with Volume Up on the charging screen): installed version, how iOS ended last time, battery; the end of the kernel log after a panic or a hang | `enxerto/charge.c`, `bergamota.c` | in use; the keys were not tried by hand |
+| Boot menu (Volume Up on the charging screen in Newton and Bersih, or held at the POCO logo): start iOS, info, fastboot, look, colour, power off. Only a chosen look or colour is written; iOS starts after 30 s without a key, or the charging screen comes back | `enxerto/menu.c` | in use from the charging screen; from the logo **not tried by hand**. In Klasik the charging screen does not open it: use the logo, or `oem tema:newton` |
 | A card with what goes over the cable: direction, name, MB, percent, speed | `enxerto/proses.h` | in use |
 | A PC can read `boot` and `userdata`, the temperatures and the battery: `oem read`, `oem telemetri`, `oem status` | `enxerto/fastboot.c`, `storage.c`, `proses.h` | in use, read only |
 | Fast storage check: many pieces in one command, as fingerprints or contents (`oem daftar`), and where the time goes (`oem waktu`) | `enxerto/daftar.h`, `ukur.h` | in use; see below |
@@ -77,11 +79,13 @@ Power and Volume Down for the stock fastboot, and the change from the 18 to iOS,
 | 1192 | One lock for everybody on the power chip's bus; the key driver read it without one | in use; failed key reads went from 42 in 3 minutes to none in 28; a long charge was not tried |
 | 1193 | Charging control gives up after six refused writes in a row, not six since the start | in use, not proven (tried on a PC) |
 | 1194 | The rear LEDs as a torch, off by itself after 300 s, when hot, on a fault and at shutdown | in use, needs `bergamotatorch=3`; the stops for heat and for a fault were not seen on the phone |
+| 1195 | Wi-Fi power save while the screen is dark | in use; stays connected and answers; **the gain for the battery is not proven yet** |
+| 1196 | The boot fill in the chosen colour, or over the whole screen | in use; needs `bergamotafb_isi=0 bergamotafb_warna=0xd7e98a` |
 
 The patches come from the files the installed kernel was built from. Two parts of that kernel are not here: an unfinished GPS test, which is off, and a
 shorter USB descriptor that 1158 makes unnecessary. The combination published here was compiled file by file, but never linked or started as such. 1186 to 1190 were applied to the files
 of the kernel installed before them and gave exactly the files of the next one. For 1191 to 1194 the six files they touch were made with every patch here that
-touches them, from the first to 1194; they are exactly the files the installed kernel was built from.
+touches them, from the first to 1194; they are exactly the files the installed kernel was built from. The two files of 1196 were checked the same way; only a comment differs. 1195 adds the same lines as in the installed kernel, but the file around them is not the same: the GPS test is missing here. That file was compiled, but never ran in this form.
 
 Boot-args of the installed image, on top of the usual ones:
 
@@ -90,6 +94,7 @@ Boot-args of the installed image, on top of the usual ones:
 - Sensors, brightness, vibration, touch: `bergamotasensors=3 bergamotaslpisee=1 bergamotaslpikeep=1 bergamotabl=1 bergamotahaptic=1 bergamotatouchdelay=20`
 - CPU, GPU, time: `bergamotacores=0xff bergamotalmh=1 bergamotacpufreq_big_max=75 bergamotagpuidle=2000 bergamotatb24=1`, and `bergamotaddrmax=1` in place of 2
 - Torch: `bergamotatorch=3`; it also needs `tools/adt-torch.py`. `kern.bergamota_inti1=0` turns 1191 off while iOS runs.
+- Looks: `bergamotafb_isi=0 bergamotafb_warna=0xd7e98a`. `kern.bergamota_wlan_ps=0` turns 1195 off while iOS runs.
 - `serial=1` in place of 3: with 3 a kernel thread kept one core busy all the time.
 
 `xnu/experimental/venus-bringup.patch` starts the hardware video codec's firmware. It decodes nothing and is not in the build.

@@ -93,6 +93,7 @@ at block 0x2b8c00, 109643 MiB per the xnu driver log); `oem gpt` shows what was 
 - `oem read:<boot|userdata>:<offset>:<length>` (hex, multiples of 4096, at most the download buffer): stages what the storage holds; `fastboot get_staged FILE` fetches it. Reads only.
 - `oem daftar:<hash|baca>:<boot|userdata>`: the same for a list of up to 4096 pieces sent with `fastboot stage`, as BLAKE2b-128 fingerprints or contents; the format is in `daftar.h`. Reads only.
 - `oem telemetri`: battery temperature, voltage, current and charge, CPU temperature. `oem waktu`: where the time went since the last report (`ukur.h`).
+- `oem tema[:newton|bersih|klasik]`, `oem warna[:bergamot|jeruk|langit]`, `oem layar[:cas|fastboot|menu]`: read or change the look, the colour and the screen shown. Refused while a job runs.
 - `oem status:<run|ok|fail|off>:<0-1000|from-to|->:<text>` and `oem data:<total bytes, hex|->:<text>`: only for the screen, what the PC is doing (`fastboot.c`, `proses.h`).
 - `oem verify:1|0` (also `getvar verify`): after every write the range is read back from UFS and compared; a mismatch fails the command (`read-back verify FAILED`). Persists until reboot.
 - `oem gpt`: INFO lines with the LUNs and the allowlisted partitions found.
